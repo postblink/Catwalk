@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { FolderOpen, FolderPlus, Sparkles, ChevronRight } from "lucide-svelte";
+  import { FolderOpen, FolderPlus, Sparkles, ChevronRight, Upload } from "lucide-svelte";
+  import LibraryBackup from "./LibraryBackup.svelte";
   import type { SlicerCandidate } from "$lib/types";
 
   let { onComplete }: { onComplete: () => void } = $props();
@@ -12,6 +13,7 @@
   let newDirParent = $state<string | null>(null);
   let newDirName = $state("3D Models");
   let libraryName = $state("My Library");
+  let showBackup = $state(false);
 
   async function pickExistingDirectory() {
     error = null;
@@ -126,6 +128,19 @@
           </div>
           <ChevronRight size={16} class="text-muted group-hover:text-fg" />
         </button>
+        <button
+          class="group flex w-full items-center justify-between rounded-lg border border-border bg-surface px-4 py-3 text-left hover:border-primary"
+          onclick={() => (showBackup = true)}
+        >
+          <div class="flex items-center gap-3">
+            <Upload size={20} class="text-green" />
+            <div>
+              <div class="font-medium">Restore a Catwalk backup</div>
+              <div class="text-sm text-muted">Restore your index and organization from a backup file.</div>
+            </div>
+          </div>
+          <ChevronRight size={16} class="text-muted group-hover:text-fg" />
+        </button>
       </div>
     {:else if mode === "create"}
       <div class="space-y-4">
@@ -198,3 +213,7 @@
     {/if}
   </div>
 </div>
+
+{#if showBackup}
+  <LibraryBackup onClose={() => (showBackup = false)} onRestored={onComplete} />
+{/if}

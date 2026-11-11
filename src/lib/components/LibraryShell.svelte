@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { Library, Settings, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle } from "lucide-svelte";
+  import { Library, DatabaseBackup, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import type {
     Library as Lib,
@@ -16,6 +16,7 @@
   import ModelGrid from "./ModelGrid.svelte";
   import DetailPane from "./DetailPane.svelte";
   import { tagHex } from "./TagChip.svelte";
+  import LibraryBackup from "./LibraryBackup.svelte";
   import { prefetchPreview } from "$lib/three/previewLoader";
   import { warmLibrary, stopWarming } from "$lib/three/warmer";
 
@@ -49,6 +50,7 @@
   let scanning = $state(false);
   let progress = $state<ScanProgress | null>(null);
   let lastResult = $state<ScanResult | null>(null);
+  let showBackup = $state(false);
 
   let unlistenProgress: UnlistenFn | null = null;
   let unlistenComplete: UnlistenFn | null = null;
@@ -375,8 +377,8 @@
       {/if}
     </nav>
     <div class="border-t border-border p-2">
-      <button class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg">
-        <Settings size={14} /> Settings
+      <button class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg" onclick={() => (showBackup = true)}>
+        <DatabaseBackup size={14} /> Backup & Restore
       </button>
       <!-- Catwalk is free and AGPL; this is a tip jar, never a gate. Uses the
            opener plugin rather than an <a target="_blank"> — in a Tauri webview a
@@ -425,6 +427,11 @@
             {models.length} model{models.length === 1 ? "" : "s"}
             {#if lastResult}
               · +{lastResult.added} ~{lastResult.updated} −{lastResult.removed}
+              {#if lastResult.unreadable > 0}
+                <span class="text-warning" title="Some files or folders could not be read. Nothing was removed from the index this scan.">
+                  · {lastResult.unreadable} unreadable
+                </span>
+              {/if}
             {/if}
           </div>
         </div>
@@ -531,3 +538,7 @@
     </div>
   </main>
 </div>
+
+{#if showBackup}
+  <LibraryBackup onClose={() => (showBackup = false)} onRestored={() => window.location.reload()} />
+{/if}

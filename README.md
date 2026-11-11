@@ -17,6 +17,7 @@ Model files end up across drives, download folders, and slicer exports. Seeing w
 - **3D viewer.** STL, OBJ, and 3MF render in an interactive viewer — orbit, pan, zoom, wireframe toggle, fullscreen popout. 3MF multicolor (painted faces, color groups, base materials) shows up the way your slicer painted it.
 - **Responsive library.** Parsing runs in a Web Worker, decoded geometry is cached to disk, and the library warms in the background after a scan. Models open quickly, including models you have not opened before.
 - **Smart organization.** Manual tags plus auto-tags inferred from slicer metadata and filenames. Search and filter the grid, save filters as smart collections, bulk-tag with multi-select.
+- **Backup and restore.** Export the index, tags, metadata, and saved collections to a versioned JSON file, then restore it into an empty Catwalk database. Model files and preview caches are not included; library folders need to remain at their saved paths. Backup files can contain private paths and notes.
 - **Slicer-aware.** 3MF projects from Bambu Studio, OrcaSlicer, PrusaSlicer, and Cura contribute their embedded preview, print time, layer height, and nozzle settings.
 - **Non-destructive.** Catwalk indexes your folders. It never moves, renames, or modifies your files.
 - **Cross-platform.** macOS, Linux, and Windows. No Electron.
