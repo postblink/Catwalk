@@ -5,3 +5,5 @@
 strictDepBuilds: false
 onlyBuiltDependencies:
   - esbuild
+allowBuilds:
+  esbuild: true

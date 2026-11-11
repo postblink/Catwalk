@@ -1,6 +1,6 @@
 [package]
 name = "catwalk"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source, cross-platform model organizer for 3D printer models"
 authors = ["Lucas <lucas@postblink.wtf>"]
 edition = "2021"
@@ -35,3 +35,5 @@ quick-xml = "0.37"
 serde_yaml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tauri-plugin-updater = "~2.12"
+tauri-plugin-process = "~2.3"

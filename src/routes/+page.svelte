@@ -3,6 +3,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import FirstLaunch from "$lib/components/FirstLaunch.svelte";
   import LibraryShell from "$lib/components/LibraryShell.svelte";
+  import UpdateNotice from "$lib/components/UpdateNotice.svelte";
+  import { checkOnLaunch } from "$lib/updater.svelte";
   import type { Library } from "$lib/types";
 
   let libraries = $state<Library[]>([]);
@@ -13,7 +15,10 @@
     loading = false;
   }
 
-  onMount(refresh);
+  onMount(() => {
+    void refresh();
+    checkOnLaunch();
+  });
 </script>
 
 {#if loading}
@@ -25,3 +30,5 @@
 {:else}
   <LibraryShell {libraries} />
 {/if}
+
+<UpdateNotice />

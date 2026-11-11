@@ -26,6 +26,22 @@ pub struct AppState {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Whether this install can replace itself in place.
+///
+/// On Linux only the AppImage can: a .deb or .rpm install belongs to the
+/// system package manager, so those users are pointed at the release page
+/// instead of being offered an install that would fail.
+#[tauri::command]
+fn can_self_update() -> bool {
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    if cfg!(target_os = "linux") {
+        return std::env::var_os("APPIMAGE").is_some();
+    }
+    true
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -38,6 +54,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -74,6 +92,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            can_self_update,
             backup::export_library_backup,
             backup::restore_library_backup,
             libraries::list_libraries,
