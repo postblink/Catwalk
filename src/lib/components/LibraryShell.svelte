@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { Library, DatabaseBackup, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle } from "lucide-svelte";
+  import { Library, DatabaseBackup, CircleArrowUp, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import type {
     Library as Lib,
@@ -17,6 +17,7 @@
   import DetailPane from "./DetailPane.svelte";
   import { tagHex } from "./TagChip.svelte";
   import LibraryBackup from "./LibraryBackup.svelte";
+  import { updater, checkForUpdate } from "$lib/updater.svelte";
   import { prefetchPreview } from "$lib/three/previewLoader";
   import { warmLibrary, stopWarming } from "$lib/three/warmer";
 
@@ -379,6 +380,14 @@
     <div class="border-t border-border p-2">
       <button class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg" onclick={() => (showBackup = true)}>
         <DatabaseBackup size={14} /> Backup & Restore
+      </button>
+      <button
+        class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg disabled:opacity-50"
+        onclick={() => void checkForUpdate({ manual: true })}
+        disabled={updater.phase === "checking" || updater.phase === "downloading"}
+        title="Asks GitHub whether a newer Catwalk release exists"
+      >
+        <CircleArrowUp size={14} /> Check for updates
       </button>
       <!-- Catwalk is free and AGPL; this is a tip jar, never a gate. Uses the
            opener plugin rather than an <a target="_blank"> — in a Tauri webview a
