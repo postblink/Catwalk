@@ -16,19 +16,42 @@ pub struct DiscoveredFile {
     pub modified: chrono::DateTime<chrono::Utc>,
 }
 
+/// What a walk found, plus how many entries it could not read.
+#[derive(Debug, Default)]
+pub struct Walk {
+    pub files: Vec<DiscoveredFile>,
+    /// Files or folders that could not be read. When this is non-zero the walk
+    /// is incomplete, so a missing path is not proof that the file is gone.
+    pub unreadable: usize,
+}
+
 /// Walk a library root and return all recognized model files.
 ///
 /// Hidden directories (dotfiles) are skipped. Symlinks are not followed to avoid
 /// cycles and escaping the library root.
-pub fn walk_library(root: &Path) -> Vec<DiscoveredFile> {
+///
+/// An unreadable file or folder below the root is logged, counted, and skipped
+/// so one bad entry doesn't block the rest of the library. Only a root that
+/// can't be read at all is an error.
+pub fn walk_library(root: &Path) -> std::io::Result<Walk> {
     let mut out = Vec::new();
+    let mut unreadable = 0usize;
 
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| !is_hidden(e.path()));
 
-    for entry in walker.filter_map(Result::ok) {
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.depth() == 0 => return Err(std::io::Error::other(e)),
+            Err(e) => {
+                tracing::warn!("skipping unreadable entry: {e}");
+                unreadable += 1;
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -39,11 +62,19 @@ pub fn walk_library(root: &Path) -> Vec<DiscoveredFile> {
             Ok(None) => continue,
             Err(e) => {
                 tracing::warn!("failed to sniff {}: {e}", path.display());
+                unreadable += 1;
                 continue;
             }
         };
 
-        let Ok(meta) = entry.metadata() else { continue };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::warn!("failed to stat {}: {e}", path.display());
+                unreadable += 1;
+                continue;
+            }
+        };
         let modified = meta
             .modified()
             .ok()
@@ -55,7 +86,10 @@ pub fn walk_library(root: &Path) -> Vec<DiscoveredFile> {
         // resolves the same on macOS/Linux).
         let relative_path = match path.strip_prefix(root) {
             Ok(p) => p.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
         };
 
         let filename = path
@@ -79,7 +113,10 @@ pub fn walk_library(root: &Path) -> Vec<DiscoveredFile> {
         });
     }
 
-    out
+    Ok(Walk {
+        files: out,
+        unreadable,
+    })
 }
 
 fn is_hidden(path: &Path) -> bool {

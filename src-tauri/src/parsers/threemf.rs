@@ -33,6 +33,17 @@ pub struct ThreeMfData {
     pub thumbnail_png: Option<Vec<u8>>,
 }
 
+/// Read only the embedded preview PNG from a 3MF, skipping the model and
+/// slicer metadata. Used to rebuild a missing thumbnail for a file whose index
+/// row is otherwise current (for example after restoring a backup).
+pub fn read_thumbnail(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
+    Ok(pick_thumbnail(&mut zip, &names))
+}
+
 /// Parse a 3MF file at `path`. Returns `Err` only if the file cannot be opened
 /// as a ZIP at all; any partial content is otherwise returned best-effort.
 pub fn parse(path: &Path) -> std::io::Result<ThreeMfData> {

@@ -28,6 +28,9 @@ pub struct ScanResult {
     pub unchanged: usize,
     pub removed: usize,
     pub total_seen: usize,
+    /// Files or folders the walk could not read. When non-zero, nothing was
+    /// pruned this run.
+    pub unreadable: usize,
 }
 
 /// Existing row state we need to decide whether a file changed.
@@ -35,6 +38,8 @@ struct ExistingRow {
     id: String,
     size_bytes: i64,
     modified_at: String,
+    byte_hash: Option<String>,
+    thumbnail_path: Option<String>,
 }
 
 /// Run a full scan of one library. `on_progress` is invoked as work proceeds so the
@@ -70,7 +75,9 @@ where
         current: None,
     });
 
-    let discovered = walk_library(root_path);
+    let walk = walk_library(root_path)?;
+    let unreadable = walk.unreadable;
+    let discovered = walk.files;
     let total = discovered.len();
 
     let mut result = ScanResult {
@@ -79,6 +86,7 @@ where
         unchanged: 0,
         removed: 0,
         total_seen: total,
+        unreadable,
     };
 
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(total);
@@ -110,7 +118,14 @@ where
         total,
         current: None,
     });
-    result.removed = prune_missing(pool, library_id, &seen_paths).await?;
+    // Only prune after a complete walk. If anything was unreadable, a path we
+    // didn't see may still exist, and dropping its row would take the model's
+    // tags and notes with it.
+    if unreadable == 0 {
+        result.removed = prune_missing(pool, library_id, &seen_paths).await?;
+    } else {
+        tracing::warn!("{unreadable} unreadable entries in library {library_id}; skipping prune");
+    }
 
     on_progress(ScanProgress {
         library_id: library_id.to_string(),
@@ -121,6 +136,48 @@ where
     });
 
     Ok(result)
+}
+
+/// An unchanged 3MF can still be missing its preview: the thumbnail cache is
+/// not part of a backup, so a restored index points at nothing. Pull the
+/// embedded PNG back out without re-hashing or re-parsing the model. Best
+/// effort — a file with no embedded preview just stays on the placeholder.
+async fn restore_missing_thumbnail(
+    pool: &SqlitePool,
+    row: &ExistingRow,
+    file: &DiscoveredFile,
+    thumb_dir: &Path,
+) {
+    if row.thumbnail_path.is_some() || !matches!(file.format, ModelFormat::ThreeMf) {
+        return;
+    }
+    let Some(byte_hash) = row.byte_hash.as_deref() else {
+        return;
+    };
+    let dest = thumb_dir.join(format!("{byte_hash}.png"));
+    if !dest.exists() {
+        match threemf::read_thumbnail(&file.absolute_path) {
+            Ok(Some(png)) => {
+                if let Err(e) = std::fs::write(&dest, png) {
+                    tracing::warn!("failed to cache thumbnail for {}: {e}", file.filename);
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("failed to read thumbnail from {}: {e}", file.filename);
+                return;
+            }
+        }
+    }
+    if let Err(e) = sqlx::query("UPDATE models SET thumbnail_path = ? WHERE id = ?")
+        .bind(dest.to_string_lossy().into_owned())
+        .bind(&row.id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!("failed to record thumbnail for {}: {e}", file.filename);
+    }
 }
 
 enum Upsert {
@@ -135,18 +192,23 @@ async fn upsert_file(
     file: &DiscoveredFile,
     thumb_dir: &Path,
 ) -> AppResult<Upsert> {
-    let existing = sqlx::query_as::<_, (String, i64, String)>(
-        "SELECT id, size_bytes, modified_at FROM models WHERE library_id = ? AND relative_path = ?",
+    let existing = sqlx::query_as::<_, (String, i64, String, Option<String>, Option<String>)>(
+        "SELECT id, size_bytes, modified_at, byte_hash, thumbnail_path FROM models \
+         WHERE library_id = ? AND relative_path = ?",
     )
     .bind(library_id)
     .bind(&file.relative_path)
     .fetch_optional(pool)
     .await?
-    .map(|(id, size_bytes, modified_at)| ExistingRow {
-        id,
-        size_bytes,
-        modified_at,
-    });
+    .map(
+        |(id, size_bytes, modified_at, byte_hash, thumbnail_path)| ExistingRow {
+            id,
+            size_bytes,
+            modified_at,
+            byte_hash,
+            thumbnail_path,
+        },
+    );
 
     let modified_rfc = file.modified.to_rfc3339();
     let size = file.size_bytes as i64;
@@ -154,6 +216,7 @@ async fn upsert_file(
     if let Some(row) = &existing {
         // Unchanged if size and mtime match — skip the expensive hash.
         if row.size_bytes == size && row.modified_at == modified_rfc {
+            restore_missing_thumbnail(pool, row, file, thumb_dir).await;
             return Ok(Upsert::Unchanged);
         }
     }
@@ -435,6 +498,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn incomplete_walk_does_not_prune_indexed_models() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (pool, root, thumbs, lib_id) = setup().await;
+        let nested = root.join("restricted");
+        std::fs::create_dir_all(&nested).unwrap();
+        write(&nested, "kept.obj", b"v 0 0 0\n");
+
+        let first = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(first.added, 1);
+
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&nested).is_ok() {
+            // Elevated users (for example root with DAC override) can still read
+            // mode-000 directories, so this host cannot exercise the failure path.
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::remove_dir_all(&root).ok();
+            return;
+        }
+        // A new readable file shows the rest of the library still gets indexed.
+        write(&root, "new.obj", b"v 1 1 1\n");
+        let second = scan_library(&pool, &lib_id, &thumbs, |_| {}).await;
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let second = second.expect("one unreadable folder must not fail the scan");
+        assert_eq!(second.unreadable, 1);
+        assert_eq!(second.added, 1, "readable files are still indexed");
+        assert_eq!(second.removed, 0, "nothing is pruned after a partial walk");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models WHERE library_id = ?")
+            .bind(&lib_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "the existing row must survive an incomplete walk");
+
+        // Once the folder is readable again, pruning resumes.
+        std::fs::remove_file(root.join("new.obj")).unwrap();
+        let third = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(third.unreadable, 0);
+        assert_eq!(third.removed, 1);
 
         std::fs::remove_dir_all(&root).ok();
     }

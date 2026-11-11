@@ -1,3 +1,4 @@
+mod backup;
 mod collections;
 mod db;
 mod error;
@@ -73,6 +74,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            backup::export_library_backup,
+            backup::restore_library_backup,
             libraries::list_libraries,
             libraries::create_library,
             libraries::create_library_dir,

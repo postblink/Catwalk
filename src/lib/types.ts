@@ -96,4 +96,5 @@ export type ScanResult = {
   unchanged: number;
   removed: number;
   total_seen: number;
+  unreadable: number;
 };
