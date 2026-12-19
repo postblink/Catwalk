@@ -523,7 +523,8 @@ mod tests {
     async fn restored_3mf_gets_its_preview_back_on_next_scan() {
         use zip::write::SimpleFileOptions;
 
-        let root = std::env::temp_dir().join(format!("catwalk-backup-3mf-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("catwalk-backup-3mf-{}", uuid::Uuid::new_v4()));
         let thumbs_a = root.join(".thumbs-a");
         let thumbs_b = root.join(".thumbs-b");
         std::fs::create_dir_all(&thumbs_a).unwrap();
@@ -538,7 +539,8 @@ mod tests {
         let model = br#"<?xml version="1.0"?><model unit="millimeter"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#;
         let file = std::fs::File::create(root.join("dragon.3mf")).unwrap();
         let mut zw = zip::ZipWriter::new(file);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zw.start_file("3D/3dmodel.model", opts).unwrap();
         zw.write_all(model).unwrap();
         zw.start_file("Metadata/plate_1.png", opts).unwrap();
@@ -559,7 +561,10 @@ mod tests {
             .fetch_one(&source)
             .await
             .unwrap();
-        assert!(before.is_some(), "the first scan should extract the preview");
+        assert!(
+            before.is_some(),
+            "the first scan should extract the preview"
+        );
 
         let backup = BackupDocument::export(&source).await.unwrap();
         let target = db().await;
@@ -573,6 +578,9 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir_all(&root).ok();
-        assert!(after.is_some(), "the scan after a restore should rebuild the preview");
+        assert!(
+            after.is_some(),
+            "the scan after a restore should rebuild the preview"
+        );
     }
 }
