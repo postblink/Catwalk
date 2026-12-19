@@ -120,9 +120,10 @@ fn detect_flavor<R: Read + std::io::Seek>(
 ) -> Flavor {
     let has = |needle: &str| names.iter().any(|n| n.eq_ignore_ascii_case(needle));
     let has_prefix = |prefix: &str| {
-        names
-            .iter()
-            .any(|n| n.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+        names.iter().any(|n| {
+            n.to_ascii_lowercase()
+                .starts_with(&prefix.to_ascii_lowercase())
+        })
     };
 
     // Prusa keeps its config under a Slic3r_PE namespace and thumbnails in
@@ -260,9 +261,19 @@ fn parse_slice_info(xml: &str, data: &mut ThreeMfData) {
                     let (mut key, mut value) = (None, None);
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            "key" => key = Some(attr.normalized_value(XmlVersion::Implicit1_0).unwrap_or_default().into_owned()),
+                            "key" => {
+                                key = Some(
+                                    attr.normalized_value(XmlVersion::Implicit1_0)
+                                        .unwrap_or_default()
+                                        .into_owned(),
+                                )
+                            }
                             "value" => {
-                                value = Some(attr.normalized_value(XmlVersion::Implicit1_0).unwrap_or_default().into_owned())
+                                value = Some(
+                                    attr.normalized_value(XmlVersion::Implicit1_0)
+                                        .unwrap_or_default()
+                                        .into_owned(),
+                                )
                             }
                             _ => {}
                         }
@@ -287,7 +298,10 @@ fn parse_slice_info(xml: &str, data: &mut ThreeMfData) {
                 } else if tag == "filament" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "type" {
-                            let t = attr.normalized_value(XmlVersion::Implicit1_0).unwrap_or_default().into_owned();
+                            let t = attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default()
+                                .into_owned();
                             if !t.is_empty() && !filaments.contains(&t) {
                                 filaments.push(t);
                             }
@@ -363,7 +377,10 @@ fn parse_project_settings(json: &str, data: &mut ThreeMfData) {
 
 fn dedup_preserve(items: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    items.into_iter().filter(|i| seen.insert(i.clone())).collect()
+    items
+        .into_iter()
+        .filter(|i| seen.insert(i.clone()))
+        .collect()
 }
 
 /// Stream the model document, accumulating the bounding box over all `<vertex>`
@@ -380,34 +397,34 @@ fn parse_model_mesh(xml: &str, data: &mut ThreeMfData) {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                match e.name().as_ref() {
-                    "vertex" => {
-                        let mut xyz = [0f64; 3];
-                        for attr in e.attributes().flatten() {
-                            let val = attr.normalized_value(XmlVersion::Implicit1_0).unwrap_or_default();
-                            let parsed = val.parse::<f64>().ok();
-                            match attr.key.as_ref() {
-                                "x" => xyz[0] = parsed.unwrap_or(0.0),
-                                "y" => xyz[1] = parsed.unwrap_or(0.0),
-                                "z" => xyz[2] = parsed.unwrap_or(0.0),
-                                _ => {}
-                            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.name().as_ref() {
+                "vertex" => {
+                    let mut xyz = [0f64; 3];
+                    for attr in e.attributes().flatten() {
+                        let val = attr
+                            .normalized_value(XmlVersion::Implicit1_0)
+                            .unwrap_or_default();
+                        let parsed = val.parse::<f64>().ok();
+                        match attr.key.as_ref() {
+                            "x" => xyz[0] = parsed.unwrap_or(0.0),
+                            "y" => xyz[1] = parsed.unwrap_or(0.0),
+                            "z" => xyz[2] = parsed.unwrap_or(0.0),
+                            _ => {}
                         }
-                        for i in 0..3 {
-                            if xyz[i] < min[i] {
-                                min[i] = xyz[i];
-                            }
-                            if xyz[i] > max[i] {
-                                max[i] = xyz[i];
-                            }
-                        }
-                        saw_vertex = true;
                     }
-                    "triangle" => triangles += 1,
-                    _ => {}
+                    for i in 0..3 {
+                        if xyz[i] < min[i] {
+                            min[i] = xyz[i];
+                        }
+                        if xyz[i] > max[i] {
+                            max[i] = xyz[i];
+                        }
+                    }
+                    saw_vertex = true;
                 }
-            }
+                "triangle" => triangles += 1,
+                _ => {}
+            },
             Ok(Event::Eof) => break,
             Err(_) => break,
             _ => {}
@@ -435,8 +452,8 @@ mod tests {
         p.push(format!("catwalk-3mf-{}-{}", std::process::id(), name));
         let f = std::fs::File::create(&p).unwrap();
         let mut zw = zip::ZipWriter::new(f);
-        let opts = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (n, bytes) in entries {
             zw.start_file(*n, opts).unwrap();
             zw.write_all(bytes).unwrap();
@@ -500,7 +517,10 @@ mod tests {
             &[
                 ("3D/3dmodel.model", MODEL_XML.as_bytes()),
                 ("Metadata/slice_info.config", SLICE_INFO.as_bytes()),
-                ("Metadata/project_settings.config", PROJECT_SETTINGS.as_bytes()),
+                (
+                    "Metadata/project_settings.config",
+                    PROJECT_SETTINGS.as_bytes(),
+                ),
                 ("Metadata/plate_1.png", &fake_png(512, 512)),
                 ("Metadata/plate_1_small.png", &fake_png(64, 64)),
             ],

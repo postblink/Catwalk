@@ -53,12 +53,11 @@ pub async fn scan_library<F>(
 where
     F: FnMut(ScanProgress),
 {
-    let root: String =
-        sqlx::query_scalar("SELECT root_path FROM libraries WHERE id = ?")
-            .bind(library_id)
-            .fetch_optional(pool)
-            .await?
-            .ok_or(AppError::NotFound)?;
+    let root: String = sqlx::query_scalar("SELECT root_path FROM libraries WHERE id = ?")
+        .bind(library_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
 
     let root_path = Path::new(&root);
     if !root_path.is_dir() {
@@ -263,13 +262,12 @@ async fn upsert_file(
         .execute(pool)
         .await?;
 
-        let canonical_id: String = sqlx::query_scalar(
-            "SELECT id FROM models WHERE library_id = ? AND relative_path = ?",
-        )
-        .bind(library_id)
-        .bind(&file.relative_path)
-        .fetch_one(pool)
-        .await?;
+        let canonical_id: String =
+            sqlx::query_scalar("SELECT id FROM models WHERE library_id = ? AND relative_path = ?")
+                .bind(library_id)
+                .bind(&file.relative_path)
+                .fetch_one(pool)
+                .await?;
         (canonical_id, Upsert::Added)
     };
 

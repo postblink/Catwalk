@@ -135,7 +135,8 @@ mod tests {
     fn detects_ascii_stl() {
         let p = tmp("a.stl");
         let mut f = File::create(&p).unwrap();
-        f.write_all(b"solid cube\nfacet normal 0 0 0\nendsolid cube\n").unwrap();
+        f.write_all(b"solid cube\nfacet normal 0 0 0\nendsolid cube\n")
+            .unwrap();
         assert_eq!(detect_format(&p).unwrap(), Some(ModelFormat::StlAscii));
         std::fs::remove_file(&p).ok();
     }
@@ -172,7 +173,10 @@ mod tests {
     #[test]
     fn gcode_and_obj_by_extension() {
         let g = tmp("e.gcode");
-        File::create(&g).unwrap().write_all(b"; orca\nG28\n").unwrap();
+        File::create(&g)
+            .unwrap()
+            .write_all(b"; orca\nG28\n")
+            .unwrap();
         assert_eq!(detect_format(&g).unwrap(), Some(ModelFormat::Gcode));
         std::fs::remove_file(&g).ok();
 

@@ -70,13 +70,17 @@ pub async fn list_models(
     let db = state.db.lock().await;
     // Turn a non-empty query into a LIKE pattern, escaping the LIKE wildcards so a
     // literal `%` or `_` in the search text matches itself.
-    let like = query.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(|q| {
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        format!("%{escaped}%")
-    });
+    let like = query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        });
 
     // The `IS NULL` guards keep the filtered and unfiltered paths on one prepared
     // statement. LIKE is case-insensitive for ASCII in SQLite by default.
@@ -357,10 +361,7 @@ pub async fn read_cached_decode(
 /// Report whether a model already has a cached decode (cheap stat, no read).
 /// Used by the background warmer to skip already-decoded models.
 #[tauri::command]
-pub async fn has_cached_decode(
-    state: State<'_, AppState>,
-    model_id: String,
-) -> AppResult<bool> {
+pub async fn has_cached_decode(state: State<'_, AppState>, model_id: String) -> AppResult<bool> {
     let key = decode_cache_key(&state, &model_id).await?;
     Ok(state.decode_dir.join(format!("{key}.bin")).is_file())
 }

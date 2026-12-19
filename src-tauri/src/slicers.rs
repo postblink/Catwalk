@@ -22,7 +22,11 @@ pub fn detect_slicer_libraries() -> AppResult<Vec<SlicerCandidate>> {
 
     // Bambu Studio
     if let Some(d) = docs.clone() {
-        candidates.push(("bambu-studio", "Bambu Studio — Documents", Some(d.join("BambuStudio"))));
+        candidates.push((
+            "bambu-studio",
+            "Bambu Studio — Documents",
+            Some(d.join("BambuStudio")),
+        ));
     }
     if let Some(h) = home.clone() {
         candidates.push((
@@ -39,7 +43,11 @@ pub fn detect_slicer_libraries() -> AppResult<Vec<SlicerCandidate>> {
 
     // OrcaSlicer
     if let Some(d) = docs.clone() {
-        candidates.push(("orca-slicer", "OrcaSlicer — Documents", Some(d.join("OrcaSlicer"))));
+        candidates.push((
+            "orca-slicer",
+            "OrcaSlicer — Documents",
+            Some(d.join("OrcaSlicer")),
+        ));
     }
     if let Some(h) = home.clone() {
         candidates.push((
@@ -56,7 +64,11 @@ pub fn detect_slicer_libraries() -> AppResult<Vec<SlicerCandidate>> {
 
     // PrusaSlicer
     if let Some(d) = docs.clone() {
-        candidates.push(("prusa-slicer", "PrusaSlicer — Documents", Some(d.join("PrusaSlicer"))));
+        candidates.push((
+            "prusa-slicer",
+            "PrusaSlicer — Documents",
+            Some(d.join("PrusaSlicer")),
+        ));
     }
 
     // Cura
