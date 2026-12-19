@@ -71,11 +71,10 @@ pub async fn create_library(
         .execute(&db.pool)
         .await?;
 
-    let (created_at,): (String,) =
-        sqlx::query_as("SELECT created_at FROM libraries WHERE id = ?")
-            .bind(&id)
-            .fetch_one(&db.pool)
-            .await?;
+    let (created_at,): (String,) = sqlx::query_as("SELECT created_at FROM libraries WHERE id = ?")
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await?;
 
     Ok(Library {
         id,
