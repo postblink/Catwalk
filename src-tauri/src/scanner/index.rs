@@ -464,7 +464,7 @@ mod tests {
     fn bin_stl(tris: u32) -> Vec<u8> {
         let mut v = vec![0u8; 80];
         v.extend_from_slice(&tris.to_le_bytes());
-        v.extend(std::iter::repeat(0u8).take(tris as usize * 50));
+        v.extend(std::iter::repeat_n(0u8, tris as usize * 50));
         v
     }
 
