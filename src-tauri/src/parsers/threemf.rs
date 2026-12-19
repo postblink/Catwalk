@@ -65,14 +65,15 @@ pub fn parse(path: &Path) -> std::io::Result<ThreeMfData> {
         .map(|s| s.to_string())
         .collect();
 
-    let mut data = ThreeMfData::default();
-
-    // 1. Embedded thumbnail: pick the PNG with the largest pixel area.
-    data.thumbnail_png = pick_thumbnail(&mut zip, &names);
+    let mut data = ThreeMfData {
+        // 1. Embedded thumbnail: pick the PNG with the largest pixel area.
+        thumbnail_png: pick_thumbnail(&mut zip, &names),
+        ..Default::default()
+    };
 
     // 2. Slicer metadata + flavor detection.
     let flavor = detect_flavor(&names, &mut zip);
-    data.format = flavor.to_string();
+    data.format = flavor.as_str().to_string();
 
     if let Some(xml) = read_entry_str(&mut zip, &names, "Metadata/slice_info.config") {
         parse_slice_info(&xml, &mut data);
@@ -102,7 +103,7 @@ enum Flavor {
 }
 
 impl Flavor {
-    fn to_string(self) -> String {
+    fn as_str(self) -> &'static str {
         match self {
             Flavor::Bambu => "3mf-bambu",
             Flavor::Orca => "3mf-orca",
@@ -110,7 +111,6 @@ impl Flavor {
             Flavor::Cura => "3mf-cura",
             Flavor::Generic => "3mf",
         }
-        .to_string()
     }
 }
 
@@ -194,7 +194,7 @@ fn pick_thumbnail<R: Read + std::io::Seek>(
         if let Some(bytes) = read_entry_bytes(zip, name) {
             if let Some((w, h)) = png_dimensions(&bytes) {
                 let area = w as u64 * h as u64;
-                if best.as_ref().map_or(true, |(b, _)| area > *b) {
+                if best.as_ref().is_none_or(|(b, _)| area > *b) {
                     best = Some((area, name.clone()));
                 }
             }
