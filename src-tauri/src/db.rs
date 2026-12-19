@@ -26,3 +26,27 @@ impl Db {
         Ok(Self { pool })
     }
 }
+
+/// An empty, fully migrated in-memory database for unit tests.
+///
+/// One connection that never expires, because each SQLite `:memory:`
+/// connection is its own database.
+#[cfg(test)]
+pub(crate) async fn memory_pool() -> SqlitePool {
+    let options = SqliteConnectOptions::from_str("sqlite::memory:")
+        .expect("valid sqlite url")
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(options)
+        .await
+        .expect("open in-memory sqlite");
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("run migrations");
+    pool
+}
