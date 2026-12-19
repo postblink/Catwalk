@@ -68,13 +68,30 @@ pnpm install
 pnpm tauri dev
 ```
 
+On Debian or Ubuntu, Tauri also needs the WebKitGTK headers:
+
+```sh
+sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+```
+
 Common scripts:
 
 ```sh
+pnpm check       # type-check with svelte-check
 pnpm test        # run the Vitest suite
 pnpm build       # build the SvelteKit front end
 pnpm tauri build # build a desktop bundle for your platform
 ```
+
+Rust checks run from `src-tauri/` (run `pnpm build` once first, because the Tauri build expects the front end in `build/`):
+
+```sh
+cargo test                   # unit tests, including in-memory SQLite tests
+cargo clippy --all-targets   # lints
+cargo fmt --all -- --check   # formatting
+```
+
+Pull requests run the same checks in CI (`.github/workflows/ci.yml`).
 
 > On Linux, the `tauri` script sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` and
 > `WEBKIT_DISABLE_COMPOSITING_MODE=1` to work around a WebKitGTK + GBM
