@@ -27,6 +27,8 @@ export type ModelRow = {
   thumbnail_path: string | null;
   modified_at: string;
   indexed_at: string;
+  /** Set while the file isn't where the last scan expected it. */
+  missing_since: string | null;
 };
 
 export type ModelMetadata = {
@@ -84,7 +86,7 @@ export type SavedSearch = {
 
 export type ScanProgress = {
   library_id: string;
-  phase: "walking" | "indexing" | "pruning" | "done";
+  phase: "walking" | "indexing" | "checking" | "done";
   processed: number;
   total: number;
   current: string | null;
@@ -94,7 +96,8 @@ export type ScanResult = {
   added: number;
   updated: number;
   unchanged: number;
-  removed: number;
+  moved: number;
+  missing: number;
   total_seen: number;
   unreadable: number;
 };

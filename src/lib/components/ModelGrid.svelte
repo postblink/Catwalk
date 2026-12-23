@@ -50,8 +50,13 @@
       class="group flex flex-col overflow-hidden rounded-lg border bg-surface-raised text-left transition-colors hover:border-primary {selectedIds.includes(model.id) ? 'border-primary' : 'border-border'}"
       onclick={(e) => onCardClick(e, index)}
     >
-      <div class="flex aspect-square items-center justify-center bg-surface">
-        <ModelThumb {model} />
+      <div class="relative flex aspect-square items-center justify-center bg-surface">
+        <div class="flex h-full w-full items-center justify-center {model.missing_since ? 'opacity-30' : ''}">
+          <ModelThumb {model} />
+        </div>
+        {#if model.missing_since}
+          <span class="absolute bottom-2 left-2 rounded bg-surface-overlay px-1.5 py-0.5 text-xs text-warning">File missing</span>
+        {/if}
       </div>
       <div class="flex flex-col gap-1 p-2.5">
         <div class="truncate text-sm font-medium" title={model.filename}>{model.filename}</div>

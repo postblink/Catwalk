@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanProgress {
     pub library_id: String,
-    pub phase: String, // "walking" | "indexing" | "pruning" | "done"
+    pub phase: String, // "walking" | "indexing" | "checking" | "done"
     pub processed: usize,
     pub total: usize,
     pub current: Option<String>,
@@ -26,10 +26,12 @@ pub struct ScanResult {
     pub added: usize,
     pub updated: usize,
     pub unchanged: usize,
-    pub removed: usize,
+    /// Files recognized at a new path, with their tags kept.
+    pub moved: usize,
+    /// Models with no file at the moment. They stay in the library.
+    pub missing: usize,
     pub total_seen: usize,
-    /// Files or folders the walk could not read. When non-zero, nothing was
-    /// pruned this run.
+    /// Files or folders the walk could not read.
     pub unreadable: usize,
 }
 
@@ -83,16 +85,23 @@ where
         added: 0,
         updated: 0,
         unchanged: 0,
-        removed: 0,
+        moved: 0,
+        missing: 0,
         total_seen: total,
         unreadable,
     };
 
-    let mut seen_paths: HashSet<String> = HashSet::with_capacity(total);
+    let seen_paths: HashSet<String> = discovered
+        .iter()
+        .map(|file| file.relative_path.clone())
+        .collect();
+
+    // Before indexing, so a moved file updates its old row instead of being
+    // added as a new, untagged model.
+    result.moved =
+        follow_moved_files(pool, library_id, root_path, &discovered, &seen_paths).await?;
 
     for (i, file) in discovered.iter().enumerate() {
-        seen_paths.insert(file.relative_path.clone());
-
         on_progress(ScanProgress {
             library_id: library_id.to_string(),
             phase: "indexing".into(),
@@ -109,22 +118,14 @@ where
         }
     }
 
-    // Prune rows for files that no longer exist on disk.
     on_progress(ScanProgress {
         library_id: library_id.to_string(),
-        phase: "pruning".into(),
+        phase: "checking".into(),
         processed: total,
         total,
         current: None,
     });
-    // Only prune after a complete walk. If anything was unreadable, a path we
-    // didn't see may still exist, and dropping its row would take the model's
-    // tags and notes with it.
-    if unreadable == 0 {
-        result.removed = prune_missing(pool, library_id, &seen_paths).await?;
-    } else {
-        tracing::warn!("{unreadable} unreadable entries in library {library_id}; skipping prune");
-    }
+    result.missing = update_missing(pool, library_id, root_path, &seen_paths).await?;
 
     on_progress(ScanProgress {
         library_id: library_id.to_string(),
@@ -384,24 +385,192 @@ async fn store_threemf_metadata(
     Ok(data)
 }
 
-/// Delete model rows whose relative_path was not seen during the walk.
-async fn prune_missing(
+/// The parts of an indexed row needed to tell a moved file from a missing one.
+#[derive(sqlx::FromRow)]
+struct IndexedPath {
+    id: String,
+    relative_path: String,
+    filename: String,
+    size_bytes: i64,
+    byte_hash: Option<String>,
+}
+
+/// Rows whose file is no longer at its recorded path.
+///
+/// Not having seen a path during the walk isn't proof: its folder may have been
+/// unreadable. A row only counts as gone when the filesystem says so.
+async fn rows_without_files(
     pool: &SqlitePool,
     library_id: &str,
+    root: &Path,
+    seen: &HashSet<String>,
+) -> AppResult<Vec<IndexedPath>> {
+    let rows: Vec<IndexedPath> = sqlx::query_as(
+        "SELECT id, relative_path, filename, size_bytes, byte_hash FROM models \
+         WHERE library_id = ? ORDER BY relative_path",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await?;
+
+    // On a case-insensitive disk, renaming a.stl to A.stl leaves the old path
+    // still answering, so compare against what the walk actually listed.
+    let seen_lower: HashSet<String> = seen.iter().map(|p| p.to_lowercase()).collect();
+    Ok(rows
+        .into_iter()
+        .filter(|row| !seen.contains(&row.relative_path))
+        .filter(|row| {
+            seen_lower.contains(&row.relative_path.to_lowercase())
+                || is_gone(&root.join(&row.relative_path))
+        })
+        .collect())
+}
+
+fn is_gone(path: &Path) -> bool {
+    use std::io::ErrorKind;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
+/// Point existing rows at files that were renamed or moved inside the library,
+/// so their tags and notes follow. Returns how many were matched.
+///
+/// A file at a new path is the same model when its contents match a row whose
+/// own file is gone. If several identical files moved, one that kept its
+/// filename is matched first, and each row is used once.
+async fn follow_moved_files(
+    pool: &SqlitePool,
+    library_id: &str,
+    root: &Path,
+    discovered: &[DiscoveredFile],
     seen: &HashSet<String>,
 ) -> AppResult<usize> {
-    let existing: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, relative_path FROM models WHERE library_id = ?")
+    let mut gone = rows_without_files(pool, library_id, root, seen).await?;
+    if gone.is_empty() {
+        return Ok(0);
+    }
+
+    let known: HashSet<String> =
+        sqlx::query_scalar("SELECT relative_path FROM models WHERE library_id = ?")
             .bind(library_id)
             .fetch_all(pool)
-            .await?;
+            .await?
+            .into_iter()
+            .collect();
+    // Only hash new files that could match: a different size is a different file.
+    let gone_sizes: HashSet<i64> = gone.iter().map(|row| row.size_bytes).collect();
+    let mut arrivals: Vec<(&DiscoveredFile, String)> = Vec::new();
+    for file in discovered {
+        if known.contains(&file.relative_path) || !gone_sizes.contains(&(file.size_bytes as i64)) {
+            continue;
+        }
+        match hash_file(&file.absolute_path) {
+            Ok(hash) => arrivals.push((file, hash)),
+            Err(e) => tracing::warn!("failed to hash {}: {e}", file.relative_path),
+        }
+    }
 
-    // Wrap deletions in a single transaction so a crash mid-prune doesn't leave
-    // the index half-pruned.
+    let mut matches: Vec<(String, &DiscoveredFile)> = Vec::new();
+    for same_name_only in [true, false] {
+        arrivals.retain(|(file, hash)| {
+            let found = gone.iter().position(|row| {
+                row.byte_hash.as_deref() == Some(hash.as_str())
+                    && (!same_name_only || row.filename == file.filename)
+            });
+            let Some(at) = found else { return true };
+            matches.push((gone.remove(at).id, *file));
+            false
+        });
+    }
+
+    let mut tx = pool.begin().await?;
+    for (id, file) in &matches {
+        sqlx::query(
+            "UPDATE models SET relative_path = ?, filename = ?, extension = ?, \
+             modified_at = ?, missing_since = NULL WHERE id = ?",
+        )
+        .bind(&file.relative_path)
+        .bind(&file.filename)
+        .bind(&file.extension)
+        .bind(file.modified.to_rfc3339())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(matches.len())
+}
+
+/// Record which models have no file right now, and clear the mark on any that
+/// came back. Nothing is deleted. Returns how many are missing.
+async fn update_missing(
+    pool: &SqlitePool,
+    library_id: &str,
+    root: &Path,
+    seen: &HashSet<String>,
+) -> AppResult<usize> {
+    let gone = rows_without_files(pool, library_id, root, seen).await?;
+    let marked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, relative_path FROM models \
+         WHERE library_id = ? AND missing_since IS NOT NULL",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    for row in &gone {
+        sqlx::query(
+            "UPDATE models SET missing_since = datetime('now') \
+             WHERE id = ? AND missing_since IS NULL",
+        )
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (id, relative_path) in &marked {
+        if seen.contains(relative_path) {
+            sqlx::query("UPDATE models SET missing_since = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(gone.len())
+}
+
+/// Forget the models marked missing in a library, along with their tags. Only
+/// ever called because the user asked. A file that has come back since the last
+/// scan is kept.
+pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<usize> {
+    let root: String = sqlx::query_scalar("SELECT root_path FROM libraries WHERE id = ?")
+        .bind(library_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let root = Path::new(&root);
+    if !root.is_dir() {
+        return Err(AppError::InvalidInput(
+            "The library folder isn't available, so Catwalk can't tell which files are really gone"
+                .into(),
+        ));
+    }
+
+    let marked: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, relative_path FROM models \
+         WHERE library_id = ? AND missing_since IS NOT NULL",
+    )
+    .bind(library_id)
+    .fetch_all(pool)
+    .await?;
+
     let mut tx = pool.begin().await?;
     let mut removed = 0;
-    for (id, rel) in existing {
-        if !seen.contains(&rel) {
+    for (id, relative_path) in marked {
+        if is_gone(&root.join(&relative_path)) {
             sqlx::query("DELETE FROM models WHERE id = ?")
                 .bind(&id)
                 .execute(&mut *tx)
@@ -467,7 +636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn indexes_prunes_and_skips_unchanged() {
+    async fn indexes_and_skips_unchanged() {
         let (pool, root, thumbs, lib_id) = setup().await;
 
         write(&root, "a.stl", &bin_stl(1));
@@ -484,11 +653,14 @@ mod tests {
         assert_eq!(r2.unchanged, 2);
         assert_eq!(r2.added, 0);
 
-        // Delete one file → it should be pruned.
+        // Delete one file: it is marked missing, not dropped.
         std::fs::remove_file(root.join("a.stl")).unwrap();
         let r3 = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
-        assert_eq!(r3.removed, 1);
+        assert_eq!(r3.missing, 1);
         assert_eq!(r3.total_seen, 1);
+
+        // Removing it is a separate, deliberate step.
+        assert_eq!(remove_missing(&pool, &lib_id).await.unwrap(), 1);
 
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models WHERE library_id = ?")
             .bind(&lib_id)
@@ -502,7 +674,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn incomplete_walk_does_not_prune_indexed_models() {
+    async fn unreadable_folder_is_not_mistaken_for_missing_files() {
         use std::os::unix::fs::PermissionsExt;
 
         let (pool, root, thumbs, lib_id) = setup().await;
@@ -529,7 +701,7 @@ mod tests {
         let second = second.expect("one unreadable folder must not fail the scan");
         assert_eq!(second.unreadable, 1);
         assert_eq!(second.added, 1, "readable files are still indexed");
-        assert_eq!(second.removed, 0, "nothing is pruned after a partial walk");
+        assert_eq!(second.missing, 0, "unreadable is not the same as gone");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM models WHERE library_id = ?")
             .bind(&lib_id)
             .fetch_one(&pool)
@@ -537,11 +709,11 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2, "the existing row must survive an incomplete walk");
 
-        // Once the folder is readable again, pruning resumes.
+        // A file that really is gone is still noticed.
         std::fs::remove_file(root.join("new.obj")).unwrap();
         let third = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
         assert_eq!(third.unreadable, 0);
-        assert_eq!(third.removed, 1);
+        assert_eq!(third.missing, 1);
 
         std::fs::remove_dir_all(&root).ok();
     }
@@ -559,6 +731,145 @@ mod tests {
         assert_eq!(rel, "deep/nested/c.obj");
         assert!(!rel.contains('\\'));
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Give the model at `rel` a tag of its own, named after the path.
+    async fn tag(pool: &SqlitePool, rel: &str) {
+        sqlx::query("INSERT INTO tags (id, name) VALUES (?1, ?1)")
+            .bind(rel)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO model_tags (model_id, tag_id) \
+             SELECT id, ?1 FROM models WHERE relative_path = ?1",
+        )
+        .bind(rel)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Every hand-tagged model as (current path, tag, is missing).
+    async fn tagged(pool: &SqlitePool) -> Vec<(String, String, bool)> {
+        sqlx::query_as(
+            "SELECT m.relative_path, mt.tag_id, m.missing_since IS NOT NULL \
+             FROM models m JOIN model_tags mt ON mt.model_id = m.id \
+             WHERE mt.source = 'manual' ORDER BY mt.tag_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn row(path: &str, tag: &str, missing: bool) -> (String, String, bool) {
+        (path.into(), tag.into(), missing)
+    }
+
+    #[tokio::test]
+    async fn renamed_and_moved_files_keep_their_tags() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "bracket.obj", b"v 0 0 0\n");
+        write(&root, "dragon.obj", b"v 1 0 0\n");
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        tag(&pool, "bracket.obj").await;
+        tag(&pool, "dragon.obj").await;
+
+        std::fs::rename(root.join("bracket.obj"), root.join("bracket v2.obj")).unwrap();
+        std::fs::create_dir(root.join("Dragons")).unwrap();
+        std::fs::rename(root.join("dragon.obj"), root.join("Dragons/dragon.obj")).unwrap();
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.moved, r.added, r.missing), (2, 0, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("bracket v2.obj", "bracket.obj", false),
+                row("Dragons/dragon.obj", "dragon.obj", false),
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn identical_files_keep_separate_tags_when_moved() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        for name in ["a.obj", "b.obj", "stays.obj"] {
+            write(&root, name, b"v 7 7 7\n");
+        }
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        for name in ["a.obj", "b.obj", "stays.obj"] {
+            tag(&pool, name).await;
+        }
+
+        // b keeps its name; a is renamed to something that sorts before it.
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::rename(root.join("b.obj"), root.join("sub/b.obj")).unwrap();
+        std::fs::rename(root.join("a.obj"), root.join("0.obj")).unwrap();
+        // A plain copy is a new model, not a move.
+        write(&root, "copy.obj", b"v 7 7 7\n");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.moved, r.added, r.missing), (2, 1, 0));
+        assert_eq!(tagged(&pool).await.len(), 3);
+        assert!(tagged(&pool)
+            .await
+            .contains(&row("sub/b.obj", "b.obj", false)));
+        assert!(tagged(&pool)
+            .await
+            .contains(&row("stays.obj", "stays.obj", false)));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn unplugged_drive_with_an_empty_mount_folder_keeps_tags() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "a.obj", b"v 0 0 0\n");
+        write(&root, "b.obj", b"v 1 0 0\n");
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        tag(&pool, "a.obj").await;
+        tag(&pool, "b.obj").await;
+
+        let away = root.with_extension("unplugged");
+        std::fs::rename(&root, &away).unwrap();
+        // No folder at all: the scan fails and changes nothing.
+        assert!(scan_library(&pool, &lib_id, &thumbs, |_| {}).await.is_err());
+        assert!(remove_missing(&pool, &lib_id).await.is_err());
+        std::fs::create_dir(&root).unwrap();
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(r.missing, 2);
+        assert_eq!(
+            tagged(&pool).await,
+            [row("a.obj", "a.obj", true), row("b.obj", "b.obj", true)]
+        );
+
+        // Reconnect, with one file renamed on another computer meanwhile.
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
+        std::fs::rename(root.join("b.obj"), root.join("c.obj")).unwrap();
+        // Back on disk but not rescanned yet: "remove missing" must spare it.
+        assert_eq!(remove_missing(&pool, &lib_id).await.unwrap(), 1);
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(r.missing, 0);
+        assert_eq!(tagged(&pool).await, [row("a.obj", "a.obj", false)]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn file_that_returns_under_a_new_name_is_recognized() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "a.obj", b"v 0 0 0\n");
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        tag(&pool, "a.obj").await;
+
+        std::fs::remove_file(root.join("a.obj")).unwrap();
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        write(&root, "later.obj", b"v 0 0 0\n");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.moved, r.added, r.missing), (1, 0, 0));
+        assert_eq!(tagged(&pool).await, [row("later.obj", "a.obj", false)]);
         std::fs::remove_dir_all(&root).ok();
     }
 }
