@@ -15,6 +15,16 @@ use quick_xml::XmlVersion;
 use std::io::Read;
 use std::path::Path;
 
+/// Upper bounds on how much of a single archive entry is inflated into memory.
+///
+/// A 3MF is a ZIP, and deflate can expand a few kilobytes into gigabytes. Every
+/// file in a library is parsed during a scan, so one hostile or corrupt download
+/// must not be able to exhaust memory. An entry over its cap is skipped and the
+/// rest of the file is still indexed.
+const MAX_THUMBNAIL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MODEL_DOC_BYTES: u64 = 512 * 1024 * 1024;
+
 /// What we managed to extract from a 3MF file.
 #[derive(Debug, Default, Clone)]
 pub struct ThreeMfData {
@@ -75,16 +85,26 @@ pub fn parse(path: &Path) -> std::io::Result<ThreeMfData> {
     let flavor = detect_flavor(&names, &mut zip);
     data.format = flavor.as_str().to_string();
 
-    if let Some(xml) = read_entry_str(&mut zip, &names, "Metadata/slice_info.config") {
+    if let Some(xml) = read_entry_str(
+        &mut zip,
+        &names,
+        "Metadata/slice_info.config",
+        MAX_CONFIG_BYTES,
+    ) {
         parse_slice_info(&xml, &mut data);
     }
-    if let Some(json) = read_entry_str(&mut zip, &names, "Metadata/project_settings.config") {
+    if let Some(json) = read_entry_str(
+        &mut zip,
+        &names,
+        "Metadata/project_settings.config",
+        MAX_CONFIG_BYTES,
+    ) {
         parse_project_settings(&json, &mut data);
     }
 
     // 3. Mesh stats from the model document.
     if let Some(model_name) = find_model_document(&names) {
-        if let Some(xml) = read_entry_str(&mut zip, &names, &model_name) {
+        if let Some(xml) = read_entry_str(&mut zip, &names, &model_name, MAX_MODEL_DOC_BYTES) {
             parse_model_mesh(&xml, &mut data);
         }
     }
@@ -138,7 +158,9 @@ fn detect_flavor<R: Read + std::io::Seek>(
     // Bambu Studio and OrcaSlicer share the slice_info.config / project_settings
     // layout. Disambiguate via the "Application" header in slice_info.config.
     if has("Metadata/slice_info.config") || has("Metadata/project_settings.config") {
-        if let Some(xml) = read_entry_str(zip, names, "Metadata/slice_info.config") {
+        if let Some(xml) =
+            read_entry_str(zip, names, "Metadata/slice_info.config", MAX_CONFIG_BYTES)
+        {
             let lower = xml.to_ascii_lowercase();
             if lower.contains("orca") {
                 return Flavor::Orca;
@@ -158,51 +180,80 @@ fn detect_flavor<R: Read + std::io::Seek>(
     Flavor::Generic
 }
 
-/// Read a named zip entry as a UTF-8 string, lossily. `None` if missing/unreadable.
+/// Read a named zip entry as a UTF-8 string, lossily. `None` if it is missing,
+/// unreadable, or inflates past `limit` bytes.
 fn read_entry_str<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     names: &[String],
     target: &str,
+    limit: u64,
 ) -> Option<String> {
     let actual = names.iter().find(|n| n.eq_ignore_ascii_case(target))?;
-    let mut f = zip.by_name(actual).ok()?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    let buf = read_entry_bytes(zip, actual, limit)?;
+    Some(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
-/// Read a named zip entry as raw bytes.
+/// Read a named zip entry as raw bytes. `None` if it is missing, unreadable, or
+/// inflates past `limit` bytes.
+///
+/// The size recorded in the archive is only a hint (it can be wrong or forged),
+/// so the limit is enforced on the bytes actually produced.
 fn read_entry_bytes<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
+    limit: u64,
 ) -> Option<Vec<u8>> {
-    let mut f = zip.by_name(name).ok()?;
+    let f = zip.by_name(name).ok()?;
+    if f.size() > limit {
+        tracing::warn!("skipping oversized 3mf entry {name} ({} bytes)", f.size());
+        return None;
+    }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
+    f.take(limit.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > limit {
+        tracing::warn!("skipping 3mf entry {name}: larger than its header claims");
+        return None;
+    }
     Some(buf)
 }
 
-/// Choose the embedded preview PNG with the largest pixel area.
+/// Read just enough of a PNG entry to learn its pixel dimensions.
+fn read_png_dimensions<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<(u32, u32)> {
+    let mut head = Vec::with_capacity(24);
+    zip.by_name(name)
+        .ok()?
+        .take(24)
+        .read_to_end(&mut head)
+        .ok()?;
+    png_dimensions(&head)
+}
+
+/// Choose the embedded preview PNG with the largest pixel area that fits under
+/// the thumbnail size cap.
 fn pick_thumbnail<R: Read + std::io::Seek>(
     zip: &mut zip::ZipArchive<R>,
     names: &[String],
 ) -> Option<Vec<u8>> {
-    let mut best: Option<(u64, String)> = None;
+    let mut candidates: Vec<(u64, &String)> = Vec::new();
     for name in names {
         if !name.to_ascii_lowercase().ends_with(".png") {
             continue;
         }
-        if let Some(bytes) = read_entry_bytes(zip, name) {
-            if let Some((w, h)) = png_dimensions(&bytes) {
-                let area = w as u64 * h as u64;
-                if best.as_ref().is_none_or(|(b, _)| area > *b) {
-                    best = Some((area, name.clone()));
-                }
-            }
+        if let Some((w, h)) = read_png_dimensions(zip, name) {
+            candidates.push((w as u64 * h as u64, name));
         }
     }
-    let (_, name) = best?;
-    read_entry_bytes(zip, &name)
+    // Largest first; a stable sort keeps archive order between equal areas.
+    candidates.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
+    candidates
+        .into_iter()
+        .find_map(|(_, name)| read_entry_bytes(zip, name, MAX_THUMBNAIL_BYTES))
 }
 
 /// Read width/height from a PNG's IHDR chunk without decoding the image.
@@ -571,6 +622,52 @@ mod tests {
         );
         let d = parse(&p).unwrap();
         assert_eq!(d.format, "3mf-orca");
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// A few KB of deflate can expand to gigabytes. Entries past the caps are
+    /// skipped instead of being inflated into memory during a scan.
+    #[test]
+    fn oversized_entries_are_skipped_not_inflated() {
+        let mut huge_png = fake_png(4096, 4096);
+        huge_png.resize(MAX_THUMBNAIL_BYTES as usize + 1024, 0);
+        let huge_config = vec![b' '; MAX_CONFIG_BYTES as usize + 1024];
+        let p = write_3mf(
+            "bomb.3mf",
+            &[
+                ("3D/3dmodel.model", MODEL_XML.as_bytes()),
+                ("Metadata/slice_info.config", &huge_config),
+                ("Metadata/plate_1.png", &huge_png),
+                ("Metadata/plate_1_small.png", &fake_png(64, 64)),
+            ],
+        );
+        assert!(
+            std::fs::metadata(&p).unwrap().len() < 1024 * 1024,
+            "the archive itself stays tiny"
+        );
+
+        let d = parse(&p).unwrap();
+        // The oversized preview is passed over for the one that fits.
+        let thumb = d.thumbnail_png.expect("the small preview is still usable");
+        assert_eq!(png_dimensions(&thumb), Some((64, 64)));
+        assert_eq!(
+            read_thumbnail(&p).unwrap().map(|t| t.len()),
+            Some(thumb.len())
+        );
+        // The oversized config is ignored; the rest of the file still parses.
+        assert_eq!(d.plate_count, None);
+        assert_eq!(d.triangle_count, Some(1));
+
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn entry_reads_stop_at_the_limit() {
+        let p = write_3mf("limit.3mf", &[("3D/3dmodel.model", MODEL_XML.as_bytes())]);
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
+        let len = MODEL_XML.len() as u64;
+        assert!(read_entry_bytes(&mut zip, "3D/3dmodel.model", len).is_some());
+        assert!(read_entry_bytes(&mut zip, "3D/3dmodel.model", len - 1).is_none());
         std::fs::remove_file(&p).ok();
     }
 
