@@ -13,8 +13,7 @@
 // main-thread loader. Correctness is never sacrificed — we only fast-path what
 // we fully understand.
 
-// @ts-ignore - three's bundled fflate ships no type declarations
-import { unzipSync } from "three/examples/jsm/libs/fflate.module.js";
+import { unzipBounded, DEFAULT_UNZIP_LIMITS, type UnzipLimits } from "./boundedUnzip";
 // Import the parser-only subpath (`txml/txml`), not the package root: the root
 // (`txml`) re-exports a Transform stream that pulls in `node:stream`, which the
 // production/worker bundle can't resolve for the browser (the build fails). The
@@ -620,15 +619,29 @@ function fetchRootModelPath(relsText: string): string | null {
   return null;
 }
 
+/** The only archive entries this parser reads; nothing else is inflated. */
+function isParsedEntry(name: string): boolean {
+  return (
+    /_rels\/.rels$/.test(name) ||
+    /^3D\/.*\.model$/.test(name) ||
+    name === "Metadata/project_settings.config" ||
+    name === "Metadata/Slic3r_PE.config"
+  );
+}
+
 /**
  * Parse a 3MF ArrayBuffer into world-space mesh buffers via the fast path.
  * Returns `{ supported: false }` (rather than throwing) when the file uses
  * features outside scope (textures, implicit functions), so the caller can fall
- * back to the main-thread loader gracefully.
+ * back to the main-thread loader gracefully. Throws a `ZipLimitError` when the
+ * archive would unpack past `limits`.
  */
-export function parse3mf(buffer: ArrayBuffer): Parse3mfResult {
+export function parse3mf(
+  buffer: ArrayBuffer,
+  limits: UnzipLimits = DEFAULT_UNZIP_LIMITS,
+): Parse3mfResult {
   const dec = new TextDecoder();
-  const zip = unzipSync(new Uint8Array(buffer)) as Record<string, Uint8Array>;
+  const zip = unzipBounded(new Uint8Array(buffer), isParsedEntry, limits);
 
   // Locate parts.
   let relsName: string | undefined;
