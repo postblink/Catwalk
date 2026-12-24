@@ -1,3 +1,4 @@
+mod atomic;
 mod backup;
 mod collections;
 mod db;
