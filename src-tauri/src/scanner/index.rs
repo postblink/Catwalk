@@ -224,13 +224,18 @@ async fn upsert_file(
     let byte_hash = hash_file(&file.absolute_path)?;
 
     let (model_id, outcome) = if let Some(row) = existing {
+        // Previews are cached under the old contents' hash. If the contents
+        // changed, forget the old picture: a 3MF gets its new embedded preview
+        // just below, and the grid renders a fresh one for STL/OBJ.
         sqlx::query(
             "UPDATE models SET filename = ?, extension = ?, size_bytes = ?, \
+             thumbnail_path = CASE WHEN byte_hash IS ? THEN thumbnail_path ELSE NULL END, \
              byte_hash = ?, modified_at = ?, indexed_at = datetime('now') WHERE id = ?",
         )
         .bind(&file.filename)
         .bind(&file.extension)
         .bind(size)
+        .bind(&byte_hash)
         .bind(&byte_hash)
         .bind(&modified_rfc)
         .bind(&row.id)
@@ -542,6 +547,56 @@ mod tests {
         let third = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
         assert_eq!(third.unreadable, 0);
         assert_eq!(third.removed, 1);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// STL/OBJ previews are rendered by the app and cached under the file's
+    /// hash. When the file is replaced with different contents, the row must
+    /// stop pointing at the old picture so a new one gets rendered.
+    #[tokio::test]
+    async fn changed_file_drops_its_stale_thumbnail() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "part.stl", &bin_stl(1));
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        // What save_thumbnail does once the grid has rendered a preview.
+        let old_hash: String = sqlx::query_scalar("SELECT byte_hash FROM models")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let old_thumb = thumbs.join(format!("{old_hash}.png"));
+        std::fs::write(&old_thumb, b"old preview").unwrap();
+        sqlx::query("UPDATE models SET thumbnail_path = ?")
+            .bind(old_thumb.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Same contents with a new mtime: the preview is still right.
+        sqlx::query("UPDATE models SET modified_at = '2000-01-01T00:00:00+00:00'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let touched = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(touched.updated, 1);
+        let kept: Option<String> = sqlx::query_scalar("SELECT thumbnail_path FROM models")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(kept.is_some(), "an unchanged file keeps its preview");
+
+        // Different contents under the same name.
+        write(&root, "part.stl", &bin_stl(2));
+        let changed = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(changed.updated, 1);
+        let (new_hash, thumb): (String, Option<String>) =
+            sqlx::query_as("SELECT byte_hash, thumbnail_path FROM models")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(new_hash, old_hash);
+        assert_eq!(thumb, None, "the old file's preview must not be reused");
 
         std::fs::remove_dir_all(&root).ok();
     }
