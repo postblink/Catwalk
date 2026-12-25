@@ -24,10 +24,32 @@ impl Db {
             .await?;
 
         back_up_before_upgrade(&pool, path).await;
-        MIGRATOR.run(&pool).await?;
+        if let Err(e) = MIGRATOR.run(&pool).await {
+            // Let go of the file, so it can be moved out of the way.
+            close(&pool).await;
+            return Err(e.into());
+        }
 
         Ok(Self { pool })
     }
+}
+
+/// Close every connection, so the file can be copied, moved or replaced.
+///
+/// `Pool::close` alone isn't enough: it can return while a connection that was
+/// just handed back is still closing. That one would go on to write to, and
+/// tidy up after, whatever file has taken the database's place by then.
+pub async fn close(pool: &SqlitePool) {
+    pool.close().await;
+    // Only counts down once a connection is really closed. Bounded, so that a
+    // stuck one can't hang the window.
+    for _ in 0..500 {
+        if pool.size() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tracing::warn!("{} database connection(s) are still open", pool.size());
 }
 
 /// Copy the database next to itself before a newer schema is applied, as
@@ -121,7 +143,7 @@ mod tests {
             .execute(&old)
             .await
             .unwrap();
-        old.close().await;
+        close(&old).await;
 
         let db = Db::open(&path).await.unwrap();
         let name: String = sqlx::query_scalar("SELECT name FROM libraries")
@@ -129,7 +151,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(name, "Old");
-        db.pool.close().await;
+        close(&db.pool).await;
 
         let copy = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&backup))
             .await
@@ -141,14 +163,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((name.as_str(), version), ("Old", 1));
-        copy.close().await;
+        close(&copy).await;
 
         // Nothing to upgrade the second time, and none for a new database.
         std::fs::remove_file(&backup).unwrap();
-        Db::open(&path).await.unwrap().pool.close().await;
+        close(&Db::open(&path).await.unwrap().pool).await;
         assert!(!backup.exists());
         let fresh = dir.join("fresh.db");
-        Db::open(&fresh).await.unwrap().pool.close().await;
+        close(&Db::open(&fresh).await.unwrap().pool).await;
         assert!(!dir.join("fresh.db.before-v2").exists());
 
         std::fs::remove_dir_all(&dir).ok();

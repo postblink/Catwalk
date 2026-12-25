@@ -9,6 +9,25 @@ export type Library = {
   root_exists: boolean;
 };
 
+/** A copy of the database made before an upgrade. */
+export type DatabaseCopy = {
+  file: string;
+  saved_at: string;
+};
+
+/** Why the library database couldn't be opened, and what can be done. */
+export type StartupProblem = {
+  kind: "newer" | "damaged" | "other";
+  detail: string;
+  database: string;
+  backups: DatabaseCopy[];
+};
+
+export type MissingCount = {
+  missing: number;
+  total: number;
+};
+
 export type SlicerCandidate = {
   slicer: string;
   label: string;

@@ -14,14 +14,21 @@ describe("loadLibraries", () => {
 
   it("returns the libraries the backend lists", async () => {
     const lib = { id: "a", name: "Models", root_path: "/m", created_at: "now", root_exists: true };
-    invokeMock.mockResolvedValueOnce([lib]);
-    expect(await loadLibraries()).toEqual({ libraries: [lib], error: null });
+    invokeMock.mockResolvedValueOnce(null).mockResolvedValueOnce([lib]);
+    expect(await loadLibraries()).toEqual({ libraries: [lib], error: null, problem: null });
     expect(invokeMock).toHaveBeenCalledWith("list_libraries");
   });
 
-  // When the database can't be opened the app state is never registered and
-  // Tauri rejects every command. That has to come back as an error to show,
-  // not as a rejection that leaves the window on "Loading…".
+  // Without a database the app state isn't registered and Tauri rejects every
+  // command that needs it, so the reason has to be asked for first.
+  it("returns the startup problem without asking for libraries", async () => {
+    const problem = { kind: "damaged", detail: "code 26", database: "/d/catwalk.db", backups: [] };
+    invokeMock.mockResolvedValueOnce(problem);
+    expect(await loadLibraries()).toEqual({ libraries: [], error: null, problem });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  // A rejection would leave the window on "Loading…".
   it("reports a failed call instead of rejecting", async () => {
     invokeMock.mockRejectedValueOnce("state not managed for field `state` on command `list_libraries`");
     const result = await loadLibraries();
@@ -48,5 +55,6 @@ describe("start page", () => {
     expect(page).toMatch(/await loadLibraries\(\)/);
     expect(page).not.toMatch(/invoke<Library\[\]>\("list_libraries"\)/);
     expect(page).toMatch(/\{:else if loadError\}/);
+    expect(page).toMatch(/\{:else if problem\}/);
   });
 });

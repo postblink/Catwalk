@@ -600,18 +600,30 @@ pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<us
         ));
     }
 
-    let marked: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, relative_path FROM models \
-         WHERE library_id = ? AND missing_since IS NOT NULL",
+    let models: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT id, relative_path, missing_since IS NOT NULL FROM models WHERE library_id = ?",
     )
     .bind(library_id)
     .fetch_all(pool)
     .await?;
 
+    // An unplugged drive can leave its empty mount folder behind, and then
+    // every file looks deleted. Nobody wants that cleaned up.
+    if models
+        .iter()
+        .all(|(_, relative_path, _)| is_gone(&root.join(relative_path)))
+    {
+        return Err(AppError::InvalidInput(
+            "None of this library's files can be found, so its drive may not be connected. \
+             Nothing was removed"
+                .into(),
+        ));
+    }
+
     let mut tx = pool.begin().await?;
     let mut removed = 0;
-    for (id, relative_path) in marked {
-        if is_gone(&root.join(&relative_path)) {
+    for (id, relative_path, marked) in models {
+        if marked && is_gone(&root.join(&relative_path)) {
             sqlx::query("DELETE FROM models WHERE id = ?")
                 .bind(&id)
                 .execute(&mut *tx)
@@ -934,6 +946,9 @@ mod tests {
             tagged(&pool).await,
             [row("a.obj", "a.obj", true), row("b.obj", "b.obj", true)]
         );
+        // One mistaken click here used to cost every tag in the library.
+        assert!(remove_missing(&pool, &lib_id).await.is_err());
+        assert_eq!(tagged(&pool).await.len(), 2);
 
         // Reconnect, with one file renamed on another computer meanwhile.
         std::fs::remove_dir(&root).unwrap();
