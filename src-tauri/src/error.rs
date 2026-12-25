@@ -8,7 +8,7 @@ pub enum AppError {
     Db(#[from] sqlx::Error),
     #[error("migrate: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),
-    #[error("invalid input: {0}")]
+    #[error("{0}")]
     InvalidInput(String),
     #[error("not found")]
     NotFound,

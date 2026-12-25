@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { Library, DatabaseBackup, CircleArrowUp, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle } from "lucide-svelte";
+  import { Library, DatabaseBackup, CircleArrowUp, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle, Plus, Settings } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { confirm } from "@tauri-apps/plugin-dialog";
+  import { confirm, open } from "@tauri-apps/plugin-dialog";
   import type {
     Library as Lib,
     ModelRow,
@@ -19,6 +19,7 @@
   import DetailPane from "./DetailPane.svelte";
   import { tagHex } from "./TagChip.svelte";
   import LibraryBackup from "./LibraryBackup.svelte";
+  import LibrarySettings from "./LibrarySettings.svelte";
   import { updater, checkForUpdate } from "$lib/updater.svelte";
   import { prefetchPreview } from "$lib/three/previewLoader";
   import { warmLibrary, stopWarming } from "$lib/three/warmer";
@@ -28,9 +29,21 @@
   // Formats the interactive viewer can parse — mirrors DetailPane's gate.
   const PREVIEWABLE = new Set(["stl", "obj", "3mf"]);
 
-  let { libraries }: { libraries: Lib[] } = $props();
+  let {
+    libraries,
+    scanOnOpen,
+    onLibrariesChanged,
+  }: {
+    libraries: Lib[];
+    /** A library that was just created and still needs its first scan. */
+    scanOnOpen: string | null;
+    /** Reload `libraries` after one is added, changed or removed. */
+    onLibrariesChanged: () => Promise<void>;
+  } = $props();
   let activeId = $state<string | null>(null);
   let active = $derived(libraries.find((l) => l.id === activeId) ?? libraries[0]);
+  // Reloading the list makes new objects; the id only changes on a real switch.
+  const openId = $derived(active?.id);
 
   let models = $state<ModelRow[]>([]);
   let loadingModels = $state(false);
@@ -53,15 +66,15 @@
   let scanning = $state(false);
   let progress = $state<ScanProgress | null>(null);
   let lastResult = $state<ScanResult | null>(null);
-  let scanError = $state<string | null>(null);
+  let actionError = $state<string | null>(null);
   // Counted over the whole library, so a search or tag filter can't hide it.
   let missingCount = $state(0);
   // Every single file gone almost always means a drive that isn't connected.
   let allMissing = $state(false);
   let showBackup = $state(false);
+  let editing = $state<Lib | null>(null);
 
   let unlistenProgress: UnlistenFn | null = null;
-  let unlistenComplete: UnlistenFn | null = null;
 
   // Monotonic token so an out-of-order response (slow query that resolves after
   // a newer search or library switch) can't clobber fresher results.
@@ -125,9 +138,9 @@
     if (!ok) return;
     try {
       await invoke("remove_missing_models", { libraryId: id });
-      scanError = null;
+      actionError = null;
     } catch (e) {
-      scanError = String(e);
+      actionError = String(e);
     }
     await Promise.all([loadModels(id), loadTags(id), loadMissingCount(id)]);
   }
@@ -237,57 +250,91 @@
 
   async function scan() {
     if (!active || scanning) return;
+    const id = active.id;
     scanning = true;
     lastResult = null;
-    scanError = null;
+    actionError = null;
+    let result: ScanResult | null = null;
+    let failure: string | null = null;
     try {
-      await invoke<ScanResult>("scan_library", { libraryId: active.id });
+      result = await invoke<ScanResult>("scan_library", { libraryId: id });
     } catch (e) {
       console.error("scan failed", e);
-      scanError = String(e);
-    } finally {
-      scanning = false;
-      progress = null;
-      const scanned = active;
-      await Promise.all([loadModels(scanned.id), loadTags(scanned.id), loadMissingCount(scanned.id)]);
-      // Auto-warm the decode cache in the background now that the scan settled.
-      warmActiveLibrary(scanned.id);
+      failure = String(e);
+    }
+    scanning = false;
+    progress = null;
+    await reloadLibraries(); // whether the folder is reachable may have changed
+    // Another library may have been opened while this one was scanning.
+    if (openId !== id) return;
+    lastResult = result;
+    // A missing folder already has its own banner, with a way to fix it.
+    if (failure && active?.root_exists !== false) actionError = failure;
+    await Promise.all([loadModels(id), loadTags(id), loadMissingCount(id)]);
+    // Auto-warm the decode cache in the background now that the scan settled.
+    warmActiveLibrary(id);
+  }
+
+  async function reloadLibraries() {
+    try {
+      await onLibrariesChanged();
+    } catch (e) {
+      actionError = String(e);
     }
   }
 
-  // Reload models + tags whenever the active library changes. Only `active` is
+  // Open a library and index it straight away.
+  async function openAndScan(id: string) {
+    activeId = id;
+    await tick(); // let the switch reset the view first
+    await scan();
+  }
+
+  async function addLibrary() {
+    actionError = null;
+    try {
+      const rootPath = await open({ directory: true, multiple: false, title: "Choose a folder to add" });
+      if (typeof rootPath !== "string") return;
+      const name = rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath;
+      const added = await invoke<Lib>("create_library", { name, rootPath });
+      await onLibrariesChanged();
+      await openAndScan(added.id);
+    } catch (e) {
+      actionError = String(e);
+    }
+  }
+
+  // Reload models + tags whenever the active library changes. Only its id is
   // tracked: the body is untracked so the reads inside loadModels/loadTags
   // (searchQuery, selectedTagId) don't make this effect re-run on every
   // keystroke — which would wipe the search box mid-type.
   $effect(() => {
-    const lib = active;
-    if (!lib) return;
+    const id = openId;
+    if (!id) return;
     untrack(() => {
       selectedIds = [];
       selectedTagId = null;
       searchQuery = "";
       stopWarming(); // drop the previous library's warm queue
-      scanError = null;
+      actionError = null;
+      lastResult = null;
       missingCount = 0;
-      loadModels(lib.id);
-      loadTags(lib.id);
-      loadMissingCount(lib.id);
+      loadModels(id);
+      loadTags(id);
+      loadMissingCount(id);
     });
   });
 
   onMount(() => {
     loadCollections();
+    if (scanOnOpen && libraries.some((l) => l.id === scanOnOpen)) void openAndScan(scanOnOpen);
 
     listen<ScanProgress>("scan:progress", (e) => {
       progress = e.payload;
     }).then((fn) => (unlistenProgress = fn));
-    listen<ScanResult>("scan:complete", (e) => {
-      lastResult = e.payload;
-    }).then((fn) => (unlistenComplete = fn));
 
     return () => {
       unlistenProgress?.();
-      unlistenComplete?.();
       if (searchTimer) clearTimeout(searchTimer);
       stopWarming();
     };
@@ -321,15 +368,27 @@
       <div class="text-sm font-semibold tracking-wide text-primary">CATWALK</div>
     </div>
     <nav class="flex-1 overflow-y-auto p-2">
-      <div class="px-2 py-1 text-xs uppercase tracking-wider text-muted">Libraries</div>
-      {#each libraries as lib (lib.id)}
-        <button
-          class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-overlay {active?.id === lib.id ? 'bg-surface-overlay text-fg' : 'text-muted'}"
-          onclick={() => (activeId = lib.id)}
-        >
-          <Library size={14} />
-          <span class="truncate">{lib.name}</span>
+      <div class="flex items-center justify-between px-2 py-1">
+        <span class="text-xs uppercase tracking-wider text-muted">Libraries</span>
+        <button class="flex items-center gap-0.5 text-xs text-muted hover:text-fg disabled:opacity-50" onclick={addLibrary} disabled={scanning} title="Add a folder as a library">
+          <Plus size={12} /> Add
         </button>
+      </div>
+      {#each libraries as lib (lib.id)}
+        <div class="group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-surface-overlay {openId === lib.id ? 'bg-surface-overlay text-fg' : 'text-muted'}">
+          <button class="flex min-w-0 flex-1 items-center gap-2 text-left" onclick={() => (activeId = lib.id)}>
+            <Library size={14} class="shrink-0" />
+            <span class="truncate">{lib.name}</span>
+          </button>
+          <button
+            class="shrink-0 rounded p-0.5 text-muted hover:text-fg focus-visible:opacity-100 group-hover:opacity-100 {openId === lib.id ? '' : 'opacity-0'}"
+            onclick={() => (editing = lib)}
+            title="Library settings"
+            aria-label="Settings for {lib.name}"
+          >
+            <Settings size={13} />
+          </button>
+        </div>
       {/each}
       <div class="mt-4 flex items-center justify-between px-2 py-1">
         <span class="text-xs uppercase tracking-wider text-muted">Tags</span>
@@ -552,20 +611,23 @@
         <div class="text-sm">
           <p class="font-medium text-fg">This library's folder isn't where Catwalk left it.</p>
           <p class="mt-1 text-muted">
-            Nothing can be opened until it's back. Expected it at
-            <code class="rounded bg-surface-overlay px-1 py-0.5 text-xs">{active.root_path}</code>
-            — if the folder moved or lives on a drive that isn't connected, restore it there or
-            reconnect the drive. Your tags and collections are safe either way.
+            Expected it at
+            <code class="rounded bg-surface-overlay px-1 py-0.5 text-xs">{active.root_path}</code>.
+            If it's on a drive that isn't connected, reconnect it and scan. If you moved the folder,
+            show Catwalk where it is now. Your tags are kept either way.
           </p>
         </div>
+        <button class="ml-auto shrink-0 rounded-md border border-border px-2 py-1 text-xs hover:bg-surface-overlay" onclick={() => (editing = active)}>
+          Find folder…
+        </button>
       </div>
     {/if}
 
-    {#if scanError}
+    {#if actionError}
       <div class="flex items-start gap-3 border-b border-danger/40 bg-danger/10 px-6 py-3 text-sm" role="alert">
         <AlertTriangle size={16} class="mt-0.5 shrink-0 text-danger" />
-        <p class="flex-1 text-fg">That didn't work: {scanError}</p>
-        <button class="text-muted hover:text-fg" aria-label="Dismiss" onclick={() => (scanError = null)}><X size={14} /></button>
+        <p class="flex-1 text-fg">That didn't work: {actionError}</p>
+        <button class="text-muted hover:text-fg" aria-label="Dismiss" onclick={() => (actionError = null)}><X size={14} /></button>
       </div>
     {/if}
 
@@ -620,4 +682,18 @@
 
 {#if showBackup}
   <LibraryBackup onClose={() => (showBackup = false)} onRestored={() => window.location.reload()} />
+{/if}
+
+{#if editing}
+  <LibrarySettings
+    library={editing}
+    {scanning}
+    onClose={() => (editing = null)}
+    onRenamed={reloadLibraries}
+    onRelocated={async (id) => {
+      await reloadLibraries();
+      await openAndScan(id);
+    }}
+    onRemoved={reloadLibraries}
+  />
 {/if}

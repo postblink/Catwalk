@@ -9,6 +9,12 @@ export type Library = {
   root_exists: boolean;
 };
 
+/** How many of a library's indexed files sit at the same path in a folder. */
+export type FolderMatch = {
+  indexed: number;
+  found: number;
+};
+
 /** A copy of the database made before an upgrade. */
 export type DatabaseCopy = {
   file: string;

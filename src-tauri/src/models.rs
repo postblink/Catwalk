@@ -174,14 +174,10 @@ pub async fn scan_library(
     };
 
     let thumb_dir = state.thumb_dir.clone();
-    let app_for_progress = app.clone();
-    let result = scanner::scan_library(&pool, &library_id, &thumb_dir, move |p: ScanProgress| {
-        let _ = app_for_progress.emit("scan:progress", &p);
+    scanner::scan_library(&pool, &library_id, &thumb_dir, move |p: ScanProgress| {
+        let _ = app.emit("scan:progress", &p);
     })
-    .await?;
-
-    let _ = app.emit("scan:complete", &result);
-    Ok(result)
+    .await
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
