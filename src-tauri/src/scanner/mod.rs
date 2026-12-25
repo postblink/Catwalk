@@ -3,4 +3,4 @@ pub mod hash;
 pub mod index;
 pub mod walk;
 
-pub use index::{scan_library, ScanProgress, ScanResult};
+pub use index::{remove_missing, scan_library, ScanProgress, ScanResult};

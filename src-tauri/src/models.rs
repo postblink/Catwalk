@@ -16,6 +16,8 @@ pub struct ModelRow {
     pub thumbnail_path: Option<String>,
     pub modified_at: String,
     pub indexed_at: String,
+    /// Set while the file isn't where the last scan expected it.
+    pub missing_since: Option<String>,
 }
 
 /// Parsed slicer/format metadata for a single model.
@@ -86,7 +88,8 @@ pub async fn list_models(
     // statement. LIKE is case-insensitive for ASCII in SQLite by default.
     let rows = sqlx::query_as::<_, ModelRow>(
         "SELECT m.id, m.library_id, m.relative_path, m.filename, m.extension, \
-         m.size_bytes, m.byte_hash, m.thumbnail_path, m.modified_at, m.indexed_at \
+         m.size_bytes, m.byte_hash, m.thumbnail_path, m.modified_at, m.indexed_at, \
+         m.missing_since \
          FROM models m \
          WHERE m.library_id = ?1 \
          AND (?2 IS NULL OR EXISTS ( \
@@ -181,6 +184,32 @@ pub async fn scan_library(
     Ok(result)
 }
 
+/// How many of a library's models had no file at the last scan.
+#[tauri::command]
+pub async fn count_missing_models(
+    state: State<'_, AppState>,
+    library_id: String,
+) -> AppResult<i64> {
+    let pool = state.db.lock().await.pool.clone();
+    let count = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM models WHERE library_id = ? AND missing_since IS NOT NULL",
+    )
+    .bind(&library_id)
+    .fetch_one(&pool)
+    .await?;
+    Ok(count)
+}
+
+/// Remove a library's missing models, and their tags, at the user's request.
+#[tauri::command]
+pub async fn remove_missing_models(
+    state: State<'_, AppState>,
+    library_id: String,
+) -> AppResult<usize> {
+    let pool = state.db.lock().await.pool.clone();
+    scanner::remove_missing(&pool, &library_id).await
+}
+
 /// Read a cached thumbnail's PNG bytes for a model. Returns `NotFound` if the
 /// model has no thumbnail. The stored path is validated against the thumbnail
 /// cache dir to prevent reading arbitrary files.
@@ -266,7 +295,7 @@ pub async fn save_thumbnail(
         ));
     }
     let dest = state.thumb_dir.join(format!("{key}.png"));
-    std::fs::write(&dest, &png)?;
+    crate::atomic::write_atomic(&dest, &png)?;
 
     let dest_str = dest.to_string_lossy().into_owned();
     {
@@ -381,6 +410,6 @@ pub async fn save_cached_decode(
     }
     let key = decode_cache_key(&state, &model_id).await?;
     let dest = state.decode_dir.join(format!("{key}.bin"));
-    std::fs::write(&dest, &data)?;
+    crate::atomic::write_atomic(&dest, &data)?;
     Ok(())
 }
