@@ -45,7 +45,14 @@ Get the installer for your platform from the [releases page](../../releases). Bu
 xattr -dr com.apple.quarantine /Applications/Catwalk.app
 ```
 
-**Windows** — run the `.exe` (or `.msi`). SmartScreen may show "Windows protected your PC"; click **More info → Run anyway**.
+**Windows** — run the `.exe` (or `.msi`).
+
+> [!IMPORTANT]
+> The Windows installers aren't signed yet, so Windows can't confirm who made them. Signing is planned.
+>
+> - If you see "Windows protected your PC", click **More info → Run anyway**.
+> - If **Smart App Control** is on, Windows 11 may block Catwalk completely, with no way to allow just one app. Please don't turn it off only for Catwalk. Wait for a signed version instead.
+> - Only download Catwalk from the [releases page](../../releases). To check a download, run `Get-FileHash .\<installer file>` in PowerShell and compare the result with the SHA-256 shown beside the file there.
 
 **Linux** — use the package for your distro:
 

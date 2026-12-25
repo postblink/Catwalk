@@ -90,11 +90,16 @@ jobs:
               *System Settings → Privacy & Security*, scroll down and choose
               *Open Anyway*. You only need to do this once.
             - **Windows** — SmartScreen shows a blue warning. Click *More info*,
-              then *Run anyway*.
+              then *Run anyway*. If Smart App Control is on, Windows 11 may block
+              Catwalk completely, with no way to allow just one app. Please don't
+              turn it off only for Catwalk; wait for a signed version instead.
             - **Linux** — no prompt; the AppImage just needs the execute bit.
 
             Catwalk never moves, renames, or edits your model files. It reads the
             folders you point it at and keeps its own index.
+
+            Only download Catwalk from this page. Each file's SHA-256 is listed
+            beside it under Assets, so you can check your copy.
 
             See the README for what it does and how to report problems.
           # Drafted so all three jobs finish uploading before anyone can download a
