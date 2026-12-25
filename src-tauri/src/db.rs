@@ -1,4 +1,5 @@
 use crate::error::AppResult;
+use sqlx::migrate::Migration;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use std::path::Path;
@@ -24,6 +25,7 @@ impl Db {
             .await?;
 
         back_up_before_upgrade(&pool, path).await;
+        accept_other_line_endings(&pool).await;
         if let Err(e) = MIGRATOR.run(&pool).await {
             // Let go of the file, so it can be moved out of the way.
             close(&pool).await;
@@ -50,6 +52,42 @@ pub async fn close(pool: &SqlitePool) {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     tracing::warn!("{} database connection(s) are still open", pool.size());
+}
+
+/// Let a database made on one system open on another.
+///
+/// Each schema change is recorded with a checksum of its SQL file. Git checks
+/// those files out with CRLF line endings on Windows and LF elsewhere, so the
+/// same change gets two checksums, and sqlx would refuse a library moved from
+/// Windows to a Mac. v0.1.0 shipped that way, so the files can't just be
+/// pinned to one style.
+async fn accept_other_line_endings(pool: &SqlitePool) {
+    for ours in MIGRATOR.iter() {
+        let lf = ours.sql.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for sql in [lf, crlf] {
+            let theirs = Migration::new(
+                ours.version,
+                ours.description.clone(),
+                ours.migration_type,
+                sql.into(),
+                ours.no_tx,
+            );
+            if theirs.checksum == ours.checksum {
+                continue;
+            }
+            // Fails on a brand new database, which has nothing recorded yet.
+            sqlx::query(
+                "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ?",
+            )
+            .bind(ours.checksum.to_vec())
+            .bind(ours.version)
+            .bind(theirs.checksum.to_vec())
+            .execute(pool)
+            .await
+            .ok();
+        }
+    }
 }
 
 /// Copy the database next to itself before a newer schema is applied, as
@@ -174,6 +212,44 @@ mod tests {
         close(&Db::open(&fresh).await.unwrap().pool).await;
         assert!(!dir.join(format!("fresh.db.before-v{latest}")).exists());
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn opens_a_database_made_on_another_system() {
+        let dir = std::env::temp_dir().join(format!("catwalk-eol-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catwalk.db");
+        let db = Db::open(&path).await.unwrap();
+
+        // Record the checksum a build with the other line endings would have.
+        let first = MIGRATOR.iter().next().unwrap();
+        let other = if first.sql.contains("\r\n") {
+            first.sql.replace("\r\n", "\n")
+        } else {
+            first.sql.replace('\n', "\r\n")
+        };
+        let checksum = Migration::new(
+            first.version,
+            first.description.clone(),
+            first.migration_type,
+            other.into(),
+            first.no_tx,
+        )
+        .checksum;
+        assert_ne!(checksum, first.checksum);
+        let record = |checksum: Vec<u8>| {
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1").bind(checksum)
+        };
+        record(checksum.to_vec()).execute(&db.pool).await.unwrap();
+        close(&db.pool).await;
+
+        let db = Db::open(&path).await.unwrap();
+
+        // A schema that really is different is still refused.
+        record(vec![0; 48]).execute(&db.pool).await.unwrap();
+        close(&db.pool).await;
+        assert!(Db::open(&path).await.is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
