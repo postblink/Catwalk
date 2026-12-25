@@ -95,6 +95,9 @@
       });
       if (seq !== loadSeq) return; // a newer load superseded this one
       models = rows;
+      // A bulk tag must only reach models that are on screen.
+      const shown = new Set(rows.map((m) => m.id));
+      if (selectedIds.some((id) => !shown.has(id))) selectedIds = selectedIds.filter((id) => shown.has(id));
     } catch (e) {
       console.error("failed to load models", e);
       if (seq === loadSeq) models = [];
