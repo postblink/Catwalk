@@ -747,9 +747,60 @@ async fn update_missing(
     Ok(gone.len())
 }
 
-/// Forget the models marked missing in a library, along with their tags. Only
-/// ever called because the user asked. A file that has come back since the last
-/// scan is kept.
+/// Give a model's tags and notes to an identical file, if there is one.
+///
+/// Copy a file, scan, then delete the original, and the tags are left on the
+/// original's entry. Suggestions nobody accepted aren't passed on, and nothing
+/// the copy already has is replaced.
+async fn hand_over_to_copy(tx: &mut sqlx::SqliteConnection, id: &str) -> AppResult<()> {
+    // A copy in the same library with the same filename is the likeliest heir.
+    let copies: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT c.id, l.root_path, c.relative_path FROM models m \
+         JOIN models c ON c.byte_hash = m.byte_hash AND c.id <> m.id \
+         JOIN libraries l ON l.id = c.library_id \
+         WHERE m.id = ? AND c.missing_since IS NULL \
+         ORDER BY c.library_id <> m.library_id, c.filename <> m.filename, c.relative_path",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let Some((copy, _, _)) = copies
+        .iter()
+        .find(|(_, root, relative_path)| Path::new(root).join(relative_path).is_file())
+    else {
+        return Ok(());
+    };
+
+    sqlx::query(
+        "INSERT INTO model_tags (model_id, tag_id, source, confidence, confirmed, created_at) \
+         SELECT ?, tag_id, source, confidence, 1, created_at FROM model_tags \
+         WHERE model_id = ? AND confirmed = 1 \
+         ON CONFLICT(model_id, tag_id) DO UPDATE SET \
+             source = excluded.source, confidence = excluded.confidence, confirmed = 1 \
+         WHERE model_tags.confirmed = 0",
+    )
+    .bind(copy)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE models SET \
+             notes = COALESCE(models.notes, old.notes), \
+             source_url = COALESCE(models.source_url, old.source_url), \
+             source_license = COALESCE(models.source_license, old.source_license) \
+         FROM (SELECT notes, source_url, source_license FROM models WHERE id = ?) AS old \
+         WHERE models.id = ?",
+    )
+    .bind(id)
+    .bind(copy)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Forget the models marked missing in a library. Their tags go to an identical
+/// file if there is one, and are lost otherwise. Only ever called because the
+/// user asked. A file that has come back since the last scan is kept.
 pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<usize> {
     let root: String = sqlx::query_scalar("SELECT root_path FROM libraries WHERE id = ?")
         .bind(library_id)
@@ -788,6 +839,7 @@ pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<us
     let mut removed = 0;
     for (id, relative_path, marked) in models {
         if marked && is_gone(&root.join(&relative_path)) {
+            hand_over_to_copy(&mut tx, &id).await?;
             sqlx::query("DELETE FROM models WHERE id = ?")
                 .bind(&id)
                 .execute(&mut *tx)
@@ -1359,5 +1411,115 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn removing_a_deleted_original_passes_its_tags_to_the_copy() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+        sqlx::query("UPDATE models SET notes = 'print at 0.2' WHERE relative_path = 'a.obj'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // The copy is scanned before the original goes, so nothing moved.
+        std::fs::create_dir(root.join("kept")).unwrap();
+        std::fs::copy(root.join("a.obj"), root.join("kept/a.obj")).unwrap();
+        std::fs::copy(root.join("a.obj"), root.join("another.obj")).unwrap();
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        // A suggestion nobody accepted isn't worth passing on. One the copy
+        // already has becomes a real tag when the original's was.
+        for (path, tag, confirmed) in [
+            ("a.obj", "b.obj", 0),
+            ("kept/a.obj", "a.obj", 0),
+            ("kept/a.obj", "c.obj", 1),
+        ] {
+            sqlx::query(
+                "INSERT INTO model_tags (model_id, tag_id, source, confirmed) \
+                 SELECT id, ?2, 'auto-tier2', ?3 FROM models WHERE relative_path = ?1",
+            )
+            .bind(path)
+            .bind(tag)
+            .bind(confirmed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        std::fs::remove_file(root.join("a.obj")).unwrap();
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!((r.moved, r.missing), (0, 1));
+
+        assert_eq!(remove_missing(&pool, &lib_id).await.unwrap(), 1);
+        let on_copy: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT tag_id, source, confirmed FROM model_tags \
+             WHERE model_id = (SELECT id FROM models WHERE relative_path = 'kept/a.obj') \
+             ORDER BY tag_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            on_copy,
+            [
+                ("a.obj".into(), "manual".into(), true),
+                ("c.obj".into(), "auto-tier2".into(), true),
+            ]
+        );
+        let notes: Vec<(String, String)> =
+            sqlx::query_as("SELECT relative_path, notes FROM models WHERE notes IS NOT NULL")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(notes, [("kept/a.obj".into(), "print at 0.2".into())]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn removing_a_model_renamed_over_another_keeps_both_sets_of_tags() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+        rename(&root, "a.obj", "b.obj");
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!(remove_missing(&pool, &lib_id).await.unwrap(), 1);
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("b.obj", "a.obj", false),
+                row("b.obj", "b.obj", false),
+                row("c.obj", "c.obj", false),
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn tags_reach_a_copy_in_another_library_but_never_a_deleted_one() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+        let other = root.with_extension("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::copy(root.join("a.obj"), other.join("a.obj")).unwrap();
+        sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES ('other', 'Other', ?)")
+            .bind(other.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        scan_library(&pool, "other", &thumbs, |_| {}).await.unwrap();
+        // This copy is deleted as well, but no scan has noticed yet.
+        std::fs::copy(root.join("a.obj"), root.join("z.obj")).unwrap();
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        std::fs::remove_file(root.join("a.obj")).unwrap();
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        std::fs::remove_file(root.join("z.obj")).unwrap();
+
+        assert_eq!(remove_missing(&pool, &lib_id).await.unwrap(), 1);
+        let library: String = sqlx::query_scalar(
+            "SELECT library_id FROM models WHERE id = \
+             (SELECT model_id FROM model_tags WHERE tag_id = 'a.obj')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(library, "other");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&other).ok();
     }
 }

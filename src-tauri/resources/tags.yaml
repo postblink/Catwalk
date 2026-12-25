@@ -5,12 +5,15 @@
 #   - id:        stable identifier (kebab-case)
 #   - label:     display name
 #   - category:  one of: category, subject, attribute, material, slicer, printer, source
-#   - aliases:   optional list of phrases to match (case-insensitive, fuzzy)
+#   - aliases:   optional list of whole words or phrases to match, ignoring case.
+#                Punctuation counts as a space, so "mini+" would match any "mini".
+#                A longer phrase wins over a shorter one inside it.
 #   - color:     optional Dracula palette token name
 #
 # Users can override or extend this file; the schema is open.
 
-version: 1
+# Raise this when a change here makes earlier filename suggestions wrong.
+version: 2
 
 tags:
   # ── Categories ──────────────────────────────────────────────
@@ -30,7 +33,7 @@ tags:
     label: Miniature
     category: category
     color: purple
-    aliases: [mini, miniature, figurine, tabletop, "28mm", "32mm", dnd, "d&d", warhammer, "40k"]
+    aliases: [mini, miniature, figurine, tabletop, "28mm scale", "32mm scale", dnd, "d&d", warhammer, "40k"]
 
   - id: category-cosplay
     label: Cosplay
@@ -66,7 +69,7 @@ tags:
     label: Electronics Enclosure
     category: category
     color: cyan
-    aliases: [enclosure, "raspberry pi", arduino, esp32, case, project box, pcb]
+    aliases: [enclosure, "raspberry pi", arduino, esp32, project box, pcb]
 
   # ── Subjects ────────────────────────────────────────────────
   - id: subject-dragon
@@ -115,7 +118,7 @@ tags:
     label: Multicolor
     category: attribute
     color: pink
-    aliases: [multicolor, "multi color", multimaterial, "multi material", ams]
+    aliases: [multicolor, "multi color", multimaterial, "multi material"]
   - id: attr-supports-needed
     label: Supports
     category: attribute
@@ -132,7 +135,7 @@ tags:
   - id: attr-tiny
     label: Tiny
     category: attribute
-    aliases: [tiny, small, mini]
+    aliases: [tiny, small]
   - id: attr-high-poly
     label: High Poly
     category: attribute
@@ -188,11 +191,11 @@ tags:
   - id: slicer-prusa
     label: PrusaSlicer
     category: slicer
-    aliases: [prusaslicer, "prusa slicer", prusa]
+    aliases: [prusaslicer, "prusa slicer"]
   - id: slicer-cura
     label: Cura
     category: slicer
-    aliases: [cura, ultimaker]
+    aliases: [cura]
   - id: slicer-superslicer
     label: SuperSlicer
     category: slicer
@@ -226,11 +229,11 @@ tags:
   - id: printer-prusa-mini
     label: Prusa Mini
     category: printer
-    aliases: ["prusa mini", "mini+"]
+    aliases: ["prusa mini"]
   - id: printer-voron
     label: Voron
     category: printer
-    aliases: [voron, "v0", "trident", "2.4"]
+    aliases: [voron]
 
   # ── Source (auto from URL domain) ───────────────────────────
   - id: source-makerworld

@@ -82,6 +82,7 @@ pub fn run() {
             models::list_models,
             models::scan_library,
             models::count_missing_models,
+            models::count_untagged_models,
             models::remove_missing_models,
             models::read_model_file,
             models::read_thumbnail,

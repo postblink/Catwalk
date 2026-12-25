@@ -78,6 +78,11 @@ async fn open<R: Runtime>(app: &impl Manager<R>, dir: &Path) -> AppResult<()> {
     if let Err(e) = tagging::seed_vocabulary(&db.pool).await {
         tracing::error!("failed to seed tag vocabulary: {e:?}");
     }
+    match tagging::drop_outdated_suggestions(&db.pool).await {
+        Ok(0) => {}
+        Ok(dropped) => tracing::info!("dropped {dropped} outdated tag suggestion(s)"),
+        Err(e) => tracing::error!("failed to check old tag suggestions: {e:?}"),
+    }
     app.manage(AppState {
         db: Arc::new(Mutex::new(db)),
         thumb_dir,

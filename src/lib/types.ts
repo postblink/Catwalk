@@ -107,6 +107,8 @@ export type SmartCollection = {
 export type SavedSearch = {
   q: string;
   tagId: string | null;
+  /** Only models with no tags. Missing in searches saved before 0.2.0. */
+  untagged?: boolean;
 };
 
 export type ScanProgress = {
