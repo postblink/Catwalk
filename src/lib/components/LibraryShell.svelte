@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { Library, DatabaseBackup, CircleArrowUp, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle, Plus, Settings } from "lucide-svelte";
+  import { Library, DatabaseBackup, CircleArrowUp, ArrowDown, ArrowUp, ChevronDown, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle, Plus, Settings } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { confirm, open } from "@tauri-apps/plugin-dialog";
   import type {
@@ -21,6 +21,7 @@
   import LibraryBackup from "./LibraryBackup.svelte";
   import LibrarySettings from "./LibrarySettings.svelte";
   import { updater, checkForUpdate } from "$lib/updater.svelte";
+  import { defaultSortOrder, parseSortOrder, sortModels, type SortField, type SortOrder } from "$lib/sort";
   import { prefetchPreview } from "$lib/three/previewLoader";
   import { warmLibrary, stopWarming } from "$lib/three/warmer";
 
@@ -45,7 +46,36 @@
   // Reloading the list makes new objects; the id only changes on a real switch.
   const openId = $derived(active?.id);
 
-  let models = $state<ModelRow[]>([]);
+  let models = $state.raw<ModelRow[]>([]);
+  const SORT_KEY = "catwalk.library.sort";
+  const directionNames = {
+    name: { asc: "A to Z", desc: "Z to A" },
+    modified: { asc: "oldest first", desc: "newest first" },
+    size: { asc: "smallest first", desc: "largest first" },
+    type: { asc: "A to Z", desc: "Z to A" },
+  };
+  let sortOrder = $state.raw(readSortOrder());
+  const sortedModels = $derived(sortModels(models, sortOrder));
+  const nextDirection = $derived(sortOrder.direction === "asc" ? "desc" : "asc");
+  const directionAction = $derived(`Sort ${directionNames[sortOrder.field][nextDirection]}`);
+
+  function readSortOrder(): SortOrder {
+    try {
+      return parseSortOrder(localStorage.getItem(SORT_KEY));
+    } catch {
+      return defaultSortOrder("name");
+    }
+  }
+
+  function setSortOrder(order: SortOrder) {
+    sortOrder = order;
+    try {
+      localStorage.setItem(SORT_KEY, `${order.field}:${order.direction}`);
+    } catch {
+      // Sorting still works; the preference just won't stick.
+    }
+  }
+
   let loadingModels = $state(false);
   // Multi-select: plain click selects one (opens the detail pane); ctrl/cmd and
   // shift extend the selection (shows the bulk action bar instead).
@@ -555,14 +585,14 @@
     </div>
   </aside>
 
-  <main class="flex flex-1 flex-col">
-    <header class="app-chrome flex items-center justify-between border-b border-border px-6 py-3">
-      <div class="shrink-0">
+  <main class="flex min-w-0 flex-1 flex-col">
+    <header class="app-chrome flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border px-6 py-3">
+      <div class="min-w-0 max-w-full">
         <div class="text-sm text-muted">Library</div>
-        <h1 class="text-lg font-semibold">{active?.name ?? "—"}</h1>
+        <h1 class="truncate text-lg font-semibold">{active?.name ?? "—"}</h1>
       </div>
 
-      <div class="relative mx-6 max-w-md flex-1">
+      <div class="relative min-w-0 max-w-md flex-[1_1_10rem]">
         <Search size={14} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
         <input
           type="text"
@@ -582,9 +612,36 @@
         {/if}
       </div>
 
-      <div class="flex shrink-0 items-center gap-4">
-        <div class="text-right">
-          <div class="text-xs text-muted">{active?.root_path}</div>
+      <div class="flex shrink-0 items-center gap-1">
+        <label class="relative">
+          <span class="sr-only">Sort by</span>
+          <select
+            class="appearance-none rounded-md border border-border bg-surface py-1.5 pl-2.5 pr-7 text-sm scheme-dark focus-visible:outline-2 focus-visible:outline-primary"
+            value={sortOrder.field}
+            onchange={(e) => setSortOrder(defaultSortOrder(e.currentTarget.value as SortField))}
+          >
+            <option value="name">Name</option>
+            <option value="modified">Date modified</option>
+            <option value="size">Size</option>
+            <option value="type">Type</option>
+          </select>
+          <ChevronDown size={14} class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted" />
+        </label>
+        <button
+          type="button"
+          class="rounded-md border border-border bg-surface p-2 text-fg hover:bg-surface-overlay focus-visible:outline-2 focus-visible:outline-primary"
+          aria-label={directionAction}
+          title={directionAction}
+          onclick={() => setSortOrder({ field: sortOrder.field, direction: nextDirection })}
+        >
+          {#if sortOrder.direction === "asc"}<ArrowUp size={14} aria-hidden="true" />
+          {:else}<ArrowDown size={14} aria-hidden="true" />{/if}
+        </button>
+      </div>
+
+      <div class="ml-auto flex min-w-0 max-w-full items-center gap-4">
+        <div class="min-w-0 text-right">
+          <div class="truncate text-xs text-muted" title={active?.root_path}>{active?.root_path}</div>
           <div class="text-xs text-muted">
             {models.length} model{models.length === 1 ? "" : "s"}
             {#if lastResult}
@@ -598,7 +655,7 @@
           </div>
         </div>
         <button
-          class="flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-fg disabled:opacity-50"
+          class="flex shrink-0 items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-fg disabled:opacity-50"
           onclick={scan}
           disabled={scanning}
         >
@@ -719,7 +776,7 @@
             {/if}
           </div>
         {:else}
-          <ModelGrid {models} bind:selectedIds />
+          <ModelGrid models={sortedModels} bind:selectedIds />
         {/if}
       </section>
 
