@@ -159,6 +159,13 @@
     if (active) loadModels(active.id);
   }
 
+  // Back to the whole library, whatever was narrowing it.
+  function showAll() {
+    selectedTagId = null;
+    selectedIds = [];
+    clearSearch();
+  }
+
   // True when the grid is narrowed by a search or tag, so an empty result can
   // explain itself rather than implying the library is unindexed.
   const filtersActive = $derived(searchQuery.trim().length > 0 || selectedTagId !== null);
@@ -245,7 +252,13 @@
   // Refresh both the grid and the sidebar counts after a tag edit in the pane.
   async function onTagsChanged() {
     if (!active) return;
-    await Promise.all([loadTags(active.id), loadModels(active.id)]);
+    const id = active.id;
+    await loadTags(id);
+    if (openId !== id) return;
+    // Taking a tag off its last model drops it from the sidebar. Filtering by
+    // it any longer would show an empty library with no sign of why.
+    if (selectedTagId && !tags.some((t) => t.id === selectedTagId)) selectedTagId = null;
+    await loadModels(id);
   }
 
   async function scan() {
@@ -402,6 +415,12 @@
           </button>
         {/if}
       </div>
+      <button
+        class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-overlay {filtersActive ? 'text-muted' : 'bg-surface-overlay text-fg'}"
+        onclick={showAll}
+      >
+        <Box size={14} class="-mx-[3px] shrink-0" /> All models
+      </button>
       {#if tags.length === 0}
         <div class="px-2 py-1 text-sm text-muted">No tags yet</div>
       {:else}
@@ -660,7 +679,7 @@
             <Box size={32} class="mb-3 opacity-50" />
             {#if filtersActive}
               <p>No models match your search or filter.</p>
-              <p class="text-sm">Try a different term or <button class="text-fg underline-offset-2 hover:underline" onclick={clearSearch}>clear the search</button>.</p>
+              <button class="text-sm text-fg underline underline-offset-2" onclick={showAll}>Show all models</button>
             {:else}
               <p>No models indexed yet.</p>
               <p class="text-sm">Hit <span class="text-fg">Scan now</span> to index this library.</p>
