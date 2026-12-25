@@ -70,6 +70,23 @@ describe("decodeCache serialize/deserialize", () => {
     expect(() => deserializeDecode(bad)).toThrow(/magic/i);
   });
 
+  // A cache file cut short (the app quit or the disk filled mid-write) keeps a
+  // valid header. It has to be rejected so the model is parsed again, rather
+  // than drawn from whatever part of the geometry made it to disk.
+  it("rejects a blob whose data section is cut short", () => {
+    const full = serializeDecode([defaultMesh(), paintedMesh()]);
+    for (const cut of [4, 12, 36, 72]) {
+      const truncated = full.slice(0, full.byteLength - cut);
+      expect(() => deserializeDecode(truncated)).toThrow(/truncated/i);
+    }
+  });
+
+  it("rejects a blob whose header claims more meshes than it holds", () => {
+    const blob = serializeDecode([defaultMesh()]);
+    new DataView(blob).setUint32(4, 0xffffffff, true);
+    expect(() => deserializeDecode(blob)).toThrow(/truncated/i);
+  });
+
   it("returns independent buffers not aliasing the source blob", () => {
     const blob = serializeDecode([defaultMesh()]);
     const out = deserializeDecode(blob);

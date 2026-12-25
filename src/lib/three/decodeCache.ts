@@ -73,7 +73,7 @@ export function serializeDecode(meshes: MeshBuffers[]): ArrayBuffer {
   return buf;
 }
 
-/** Parse a CWD1 ArrayBuffer back into mesh buffers. Throws on a malformed blob. */
+/** Parse a CWD1 ArrayBuffer back into mesh buffers. Throws on a malformed or truncated blob. */
 export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
   const dv = new DataView(buf);
   if (buf.byteLength < HEADER_FIXED) throw new Error("decode blob too small");
@@ -82,6 +82,8 @@ export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
   }
 
   const count = dv.getUint32(4, true);
+  const headerBytes = HEADER_FIXED + count * DESC_BYTES;
+  if (headerBytes > buf.byteLength) throw new Error("decode blob truncated (header)");
   const descs: { kind: number; pos: number; norm: number; col: number; idx: number }[] = [];
   let h = HEADER_FIXED;
   for (let i = 0; i < count; i++) {
@@ -95,7 +97,15 @@ export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
     h += DESC_BYTES;
   }
 
-  let off = HEADER_FIXED + count * DESC_BYTES;
+  // A file cut short mid-write still has a valid header, and slice() would
+  // quietly hand back shorter arrays. Check the declared sizes add up first.
+  let dataBytes = 0;
+  for (const d of descs) dataBytes += (d.pos + d.norm + d.col + d.idx) * 4;
+  if (headerBytes + dataBytes !== buf.byteLength) {
+    throw new Error("decode blob truncated or has trailing data");
+  }
+
+  let off = headerBytes;
   const meshes: MeshBuffers[] = [];
   const takeF32 = (len: number) => {
     const a = new Float32Array(buf.slice(off, off + len * 4));

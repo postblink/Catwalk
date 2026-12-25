@@ -16,18 +16,19 @@ use sqlx::SqlitePool;
 use std::collections::HashSet;
 
 /// Insert every vocabulary tag, ignoring ones that already exist. Idempotent.
+///
+/// Tag names are unique as well as ids, so a tag the user already made under
+/// the same name as a vocabulary entry is left alone and that entry is skipped.
+/// It must not stop the rest of the vocabulary from being seeded.
 pub async fn seed_vocabulary(pool: &SqlitePool) -> AppResult<()> {
     for t in &vocab().tags {
-        sqlx::query(
-            "INSERT INTO tags (id, name, color, category) VALUES (?, ?, ?, ?) \
-             ON CONFLICT(id) DO NOTHING",
-        )
-        .bind(&t.id)
-        .bind(&t.label)
-        .bind(&t.color)
-        .bind(&t.category)
-        .execute(pool)
-        .await?;
+        sqlx::query("INSERT OR IGNORE INTO tags (id, name, color, category) VALUES (?, ?, ?, ?)")
+            .bind(&t.id)
+            .bind(&t.label)
+            .bind(&t.color)
+            .bind(&t.category)
+            .execute(pool)
+            .await?;
     }
     Ok(())
 }
@@ -132,14 +133,18 @@ pub async fn apply_auto_tags(
     let assignments = auto_tag(input);
     let mut applied = 0;
     for a in assignments {
+        // A vocabulary tag can be absent (see seed_vocabulary). Skip that one
+        // suggestion rather than fail the insert and lose the rest.
         let res = sqlx::query(
             "INSERT INTO model_tags (model_id, tag_id, source, confidence, confirmed) \
-             VALUES (?, ?, ?, ?, 0) ON CONFLICT(model_id, tag_id) DO NOTHING",
+             SELECT ?, ?, ?, ?, 0 WHERE EXISTS (SELECT 1 FROM tags WHERE id = ?) \
+             ON CONFLICT(model_id, tag_id) DO NOTHING",
         )
         .bind(model_id)
         .bind(&a.tag_id)
         .bind(&a.source)
         .bind(a.confidence)
+        .bind(&a.tag_id)
         .execute(pool)
         .await?;
         applied += res.rows_affected() as usize;
@@ -269,5 +274,57 @@ mod tests {
         };
         let ids: Vec<String> = auto_tag(&input).into_iter().map(|t| t.tag_id).collect();
         assert!(!ids.contains(&"material-abs".to_string()));
+    }
+
+    /// A tag the user made by hand can share its name with a vocabulary entry
+    /// that a later version adds. That one entry is skipped; everything else
+    /// still seeds, and auto-tagging carries on without the skipped tag.
+    #[tokio::test]
+    async fn user_tag_with_a_vocabulary_name_does_not_block_seeding() {
+        let pool = crate::db::memory_pool().await;
+        let pla = vocab()
+            .tags
+            .iter()
+            .find(|t| t.id == "material-pla")
+            .unwrap();
+        sqlx::query("INSERT INTO tags (id, name) VALUES ('user-made', ?)")
+            .bind(pla.label.to_uppercase())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        seed_vocabulary(&pool).await.unwrap();
+        let seeded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tags WHERE id != 'user-made'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(seeded as usize, vocab().tags.len() - 1);
+
+        sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES ('lib', 'lib', '/x')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO models (id, library_id, relative_path, filename, extension, size_bytes, modified_at) \
+             VALUES ('m', 'lib', 'widget.3mf', 'widget.3mf', '3mf', 1, 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fils = vec!["PLA".to_string()];
+        let input = AutoTagInput {
+            filename: "widget.3mf",
+            format: Some("3mf-bambu"),
+            filament_types: &fils,
+            ..Default::default()
+        };
+        // material-pla is missing, slicer-bambu is not.
+        apply_auto_tags(&pool, "m", &input).await.unwrap();
+        let tags: Vec<String> =
+            sqlx::query_scalar("SELECT tag_id FROM model_tags WHERE model_id = 'm'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(tags, vec!["slicer-bambu".to_string()]);
     }
 }
