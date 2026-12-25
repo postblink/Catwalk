@@ -2,19 +2,22 @@
   import { onMount } from "svelte";
   import FirstLaunch from "$lib/components/FirstLaunch.svelte";
   import LibraryShell from "$lib/components/LibraryShell.svelte";
+  import StartupProblem from "$lib/components/StartupProblem.svelte";
   import UpdateNotice from "$lib/components/UpdateNotice.svelte";
   import { checkOnLaunch } from "$lib/updater.svelte";
   import { loadLibraries } from "$lib/libraries";
-  import type { Library } from "$lib/types";
+  import type { Library, StartupProblem as Problem } from "$lib/types";
 
   let libraries = $state<Library[]>([]);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
+  let problem = $state<Problem | null>(null);
 
   async function refresh() {
     const result = await loadLibraries();
     libraries = result.libraries;
     loadError = result.error;
+    problem = result.problem;
     loading = false;
   }
 
@@ -28,12 +31,12 @@
   <div class="flex h-full w-full items-center justify-center text-muted">
     Loading…
   </div>
+{:else if problem}
+  <StartupProblem {problem} onChange={refresh} />
 {:else if loadError}
-  <!-- Without this the window sat on "Loading…" for good whenever the library
-       database couldn't be opened, with nothing to say what was wrong. -->
   <div class="flex h-full w-full items-center justify-center p-8">
     <div class="w-full max-w-lg rounded-xl border border-danger/40 bg-danger/10 p-6" role="alert">
-      <h1 class="text-lg font-semibold">Catwalk couldn't open its library database</h1>
+      <h1 class="text-lg font-semibold">Catwalk couldn't load your libraries</h1>
       <p class="mt-2 text-sm text-muted">
         Your model files are untouched. Quit and reopen Catwalk; if this keeps happening, the
         details below will help with a bug report.

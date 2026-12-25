@@ -184,15 +184,22 @@ pub async fn scan_library(
     Ok(result)
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct MissingCount {
+    pub missing: i64,
+    pub total: i64,
+}
+
 /// How many of a library's models had no file at the last scan.
 #[tauri::command]
 pub async fn count_missing_models(
     state: State<'_, AppState>,
     library_id: String,
-) -> AppResult<i64> {
+) -> AppResult<MissingCount> {
     let pool = state.db.lock().await.pool.clone();
-    let count = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM models WHERE library_id = ? AND missing_since IS NOT NULL",
+    let count = sqlx::query_as(
+        "SELECT COUNT(missing_since) AS missing, COUNT(*) AS total \
+         FROM models WHERE library_id = ?",
     )
     .bind(&library_id)
     .fetch_one(&pool)

@@ -9,6 +9,7 @@
     Library as Lib,
     ModelRow,
     ScanProgress,
+    MissingCount,
     ScanResult,
     TagCount,
     SmartCollection,
@@ -55,6 +56,8 @@
   let scanError = $state<string | null>(null);
   // Counted over the whole library, so a search or tag filter can't hide it.
   let missingCount = $state(0);
+  // Every single file gone almost always means a drive that isn't connected.
+  let allMissing = $state(false);
   let showBackup = $state(false);
 
   let unlistenProgress: UnlistenFn | null = null;
@@ -101,8 +104,10 @@
 
   async function loadMissingCount(libraryId: string) {
     try {
-      const count = await invoke<number>("count_missing_models", { libraryId });
-      if (active?.id === libraryId) missingCount = count;
+      const { missing, total } = await invoke<MissingCount>("count_missing_models", { libraryId });
+      if (active?.id !== libraryId) return;
+      missingCount = missing;
+      allMissing = missing === total;
     } catch (e) {
       console.error("failed to count missing models", e);
     }
@@ -568,12 +573,19 @@
       <div class="flex items-start gap-3 border-b border-warning/30 bg-warning/10 px-6 py-3 text-sm" role="status">
         <AlertTriangle size={16} class="mt-0.5 shrink-0 text-warning" />
         <p class="flex-1 text-fg">
-          {missingCount === 1 ? "1 model's file is" : `${missingCount} models' files are`} missing. Tags are kept. If a
-          drive isn't connected, reconnect it and scan again.
+          {#if allMissing}
+            None of this library's files can be found. If they're on a drive, reconnect it and scan again. Tags are
+            kept.
+          {:else}
+            {missingCount === 1 ? "1 model's file is" : `${missingCount} models' files are`} missing. Tags are kept. If a
+            drive isn't connected, reconnect it and scan again.
+          {/if}
         </p>
+        {#if !allMissing}
         <button class="shrink-0 rounded-md border border-border px-2 py-1 text-xs hover:bg-surface-overlay" onclick={removeMissing}>
           Remove missing…
         </button>
+        {/if}
       </div>
     {/if}
 

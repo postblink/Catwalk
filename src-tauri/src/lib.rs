@@ -8,11 +8,12 @@ mod models;
 mod parsers;
 mod scanner;
 mod slicers;
+mod startup;
 mod tagging;
 mod tags;
 mod vocab;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::Manager;
 use tokio::sync::Mutex;
@@ -43,56 +44,6 @@ fn can_self_update() -> bool {
     true
 }
 
-/// How old a leftover cache temp file must be before startup deletes it.
-const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-
-/// Open the library database under `app_data_dir` and register the app state.
-///
-/// This has to finish before setup returns. The window calls `list_libraries`
-/// as soon as it loads, and Tauri rejects a command whose state isn't managed
-/// yet instead of queueing it. When the open ran in the background, a slow
-/// first start (new profile, cold disk) lost that race and left the window on
-/// "Loading…" for good.
-fn init_state<R: tauri::Runtime>(app: &tauri::App<R>, app_data_dir: &Path) {
-    std::fs::create_dir_all(app_data_dir).ok();
-    let db_path = app_data_dir.join("catwalk.db");
-    let thumb_dir = app_data_dir.join("thumbnails");
-    std::fs::create_dir_all(&thumb_dir).ok();
-    let decode_dir = app_data_dir.join("decodes");
-    std::fs::create_dir_all(&decode_dir).ok();
-    // Clear temp files left by cache writes that a crash interrupted. The age
-    // floor keeps a second running instance's in-flight writes safe.
-    for dir in [&thumb_dir, &decode_dir] {
-        let removed = atomic::remove_stale_temps(dir, STALE_TEMP_AGE);
-        if removed > 0 {
-            tracing::info!("removed {removed} stale temp file(s) from {dir:?}");
-        }
-    }
-
-    let opened = tauri::async_runtime::block_on(async {
-        let db = db::Db::open(&db_path).await?;
-        // Seed the curated tag vocabulary so well-known tag ids exist for
-        // auto-tagging FK integrity and display.
-        if let Err(e) = tagging::seed_vocabulary(&db.pool).await {
-            tracing::error!("failed to seed tag vocabulary: {e:?}");
-        }
-        Ok::<_, error::AppError>(db)
-    });
-    match opened {
-        Ok(db) => {
-            app.manage(AppState {
-                db: Arc::new(Mutex::new(db)),
-                thumb_dir,
-                decode_dir,
-            });
-            tracing::info!("database ready at {:?}", db_path);
-        }
-        Err(e) => {
-            tracing::error!("failed to open database: {e:?}");
-        }
-    }
-}
-
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -109,11 +60,15 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().expect("app data dir resolvable");
-            init_state(app, &app_data_dir);
+            startup::init_state(app, &app_data_dir);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             can_self_update,
+            startup::startup_problem,
+            startup::retry_startup,
+            startup::restore_database_copy,
+            startup::start_with_empty_database,
             backup::export_library_backup,
             backup::restore_library_backup,
             libraries::list_libraries,
@@ -144,77 +99,4 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The window asks for the library list the moment it loads, so the state
-    /// has to exist by the time setup hands control back, not some time after.
-    #[test]
-    fn state_is_managed_as_soon_as_init_returns() {
-        let dir = std::env::temp_dir().join(format!("catwalk-startup-{}", uuid::Uuid::new_v4()));
-        let app = tauri::test::mock_app();
-
-        init_state(&app, &dir);
-
-        let state = app
-            .try_state::<AppState>()
-            .expect("app state should be managed before init_state returns");
-        let (libraries, tags): (i64, i64) = tauri::async_runtime::block_on(async {
-            let db = state.db.lock().await;
-            sqlx::query_as("SELECT (SELECT COUNT(*) FROM libraries), (SELECT COUNT(*) FROM tags)")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap()
-        });
-        assert_eq!(libraries, 0, "a new profile starts with no libraries");
-        assert!(tags > 0, "the tag vocabulary should already be seeded");
-        assert!(dir.join("catwalk.db").is_file());
-        assert!(state.thumb_dir.is_dir() && state.decode_dir.is_dir());
-
-        tauri::async_runtime::block_on(async { state.db.lock().await.pool.close().await });
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A cache write killed before its rename leaves a temp file that nothing
-    /// else would ever delete, so startup clears the old ones.
-    #[test]
-    fn startup_clears_temp_files_left_by_interrupted_cache_writes() {
-        let dir = std::env::temp_dir().join(format!("catwalk-startup-{}", uuid::Uuid::new_v4()));
-        let id = uuid::Uuid::new_v4();
-        let leftover = |sub: &str, name: &str, age: std::time::Duration| {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
-            let path = dir.join(sub).join(name);
-            std::fs::write(&path, b"partial").unwrap();
-            let file = std::fs::File::options().write(true).open(&path).unwrap();
-            file.set_modified(std::time::SystemTime::now() - age)
-                .unwrap();
-            path
-        };
-        let stale_decode = leftover("decodes", &format!(".abc.bin.{id}.tmp"), STALE_TEMP_AGE * 2);
-        let stale_thumb = leftover(
-            "thumbnails",
-            &format!(".abc.png.{id}.tmp"),
-            STALE_TEMP_AGE * 2,
-        );
-        let fresh = leftover(
-            "decodes",
-            &format!(".def.bin.{id}.tmp"),
-            std::time::Duration::ZERO,
-        );
-        let cached = leftover("decodes", "abc.bin", STALE_TEMP_AGE * 2);
-        let app = tauri::test::mock_app();
-
-        init_state(&app, &dir);
-
-        assert!(!stale_decode.exists() && !stale_thumb.exists());
-        assert!(fresh.exists(), "a write that may still be running is kept");
-        assert!(cached.exists(), "cache entries are never swept");
-
-        let state = app.try_state::<AppState>().unwrap();
-        tauri::async_runtime::block_on(async { state.db.lock().await.pool.close().await });
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }
