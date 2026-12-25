@@ -431,6 +431,8 @@ fn parse_part(source: impl BufRead, left: &mut Limits) -> Result<Part, Reason> {
     let mut object: Option<(String, Object)> = None;
     let mut in_mesh = false;
     let mut in_build = false;
+    // True until the first element, the part's own `<model>`, has been read.
+    let mut first_element = true;
 
     let mut buf = Vec::new();
     loop {
@@ -470,11 +472,9 @@ fn parse_part(source: impl BufRead, left: &mut Limits) -> Result<Part, Reason> {
                 }
             }
             "mesh" => in_mesh = !empty && object.is_some(),
-            "model" => {
-                if let Some(unit) = attribute(&e, "unit") {
-                    part.mm_per_unit = mm_per_unit(&unit);
-                }
-            }
+            // The first element states the unit of the part. A `<model>` after
+            // it is some extension's element.
+            "model" if first_element => part.mm_per_unit = part_unit(&e),
             "object" => {
                 left.nodes = left.nodes.checked_sub(1).ok_or(Reason::TooComplex)?;
                 let id = attribute(&e, "id").unwrap_or_default();
@@ -500,6 +500,7 @@ fn parse_part(source: impl BufRead, left: &mut Limits) -> Result<Part, Reason> {
             }
             _ => {}
         }
+        first_element = false;
         buf.clear();
     }
     // A document cut off inside an object still counts what was read of it.
@@ -564,6 +565,20 @@ fn parse_transform(text: &str) -> Option<Affine> {
             .filter(|v| v.is_finite())?;
     }
     values.next().is_none().then_some(m)
+}
+
+/// Millimeters per unit of the part whose `<model>` element is `e`.
+///
+/// Only the attribute called exactly `unit` states it. With a prefix it is an
+/// extension's own attribute (`vendor:unit`) or the declaration of a namespace
+/// prefix that happens to be called `unit` (`xmlns:unit`), neither of which
+/// says anything about the unit.
+fn part_unit(e: &BytesStart) -> f64 {
+    e.attributes()
+        .flatten()
+        .find(|attr| attr.key.as_ref() == "unit")
+        .and_then(|attr| attr.normalized_value(XmlVersion::Implicit1_0).ok())
+        .map_or(1.0, |unit| mm_per_unit(&unit))
 }
 
 /// Millimeters per `unit`, a 3MF `ST_Unit`. Anything else is read as the
@@ -1073,6 +1088,37 @@ mod tests {
         let a = model(&box_object(1, [10.0, 10.0, 10.0]), "");
         let s = stats(&[(ROOT, &root), ("3D/Objects/a.model", &a)]).unwrap();
         assert_bbox(&s, [25.4, 50.8, 0.0], [35.4, 60.8, 10.0]);
+    }
+
+    /// Only the `unit` attribute of the part's own `<model>` states the unit.
+    /// An extension may add an attribute or an element of the same name, and a
+    /// namespace prefix may be called `unit`: a reader has to ignore all three.
+    #[test]
+    fn unit_lookalikes_from_extensions_are_ignored() {
+        let cube = box_object(1, [1.0, 1.0, 1.0]);
+        let build = r#"<build><item objectid="1"/></build>"#;
+        let element = r#"<v:model unit="meter"/>"#;
+        // The attributes that take the place of the unit on `<model>`, what
+        // comes ahead of the cube, and the side of the cube in millimeters.
+        for (attributes, resources, side) in [
+            // An extension's own `unit`, ahead of the real one and without it.
+            (
+                r#"xmlns:v="urn:example:vendor" v:unit="inch" unit="millimeter""#,
+                "",
+                1.0,
+            ),
+            (r#"xmlns:v="urn:example:vendor" v:unit="inch""#, "", 1.0),
+            // A namespace prefix called `unit`, declared ahead of the attribute.
+            (r#"xmlns:unit="urn:example:vendor" unit="inch""#, "", 25.4),
+            // An extension's element called `model`, with a unit of its own.
+            (r#"xmlns:v="urn:example:vendor" unit="inch""#, element, 25.4),
+            (r#"xmlns:v="urn:example:vendor""#, element, 1.0),
+        ] {
+            let root = model(&format!("{resources}{cube}"), build)
+                .replace(r#"unit="millimeter""#, attributes);
+            let s = stats(&[(ROOT, &root)]).unwrap();
+            assert_bbox(&s, [0.0; 3], [side; 3]);
+        }
     }
 
     /// Transforms that overflow place vertices at infinity: there is no box to
