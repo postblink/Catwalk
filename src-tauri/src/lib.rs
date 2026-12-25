@@ -1,3 +1,4 @@
+mod atomic;
 mod backup;
 mod collections;
 mod db;
@@ -42,6 +43,9 @@ fn can_self_update() -> bool {
     true
 }
 
+/// How old a leftover cache temp file must be before startup deletes it.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 /// Open the library database under `app_data_dir` and register the app state.
 ///
 /// This has to finish before setup returns. The window calls `list_libraries`
@@ -56,6 +60,14 @@ fn init_state<R: tauri::Runtime>(app: &tauri::App<R>, app_data_dir: &Path) {
     std::fs::create_dir_all(&thumb_dir).ok();
     let decode_dir = app_data_dir.join("decodes");
     std::fs::create_dir_all(&decode_dir).ok();
+    // Clear temp files left by cache writes that a crash interrupted. The age
+    // floor keeps a second running instance's in-flight writes safe.
+    for dir in [&thumb_dir, &decode_dir] {
+        let removed = atomic::remove_stale_temps(dir, STALE_TEMP_AGE);
+        if removed > 0 {
+            tracing::info!("removed {removed} stale temp file(s) from {dir:?}");
+        }
+    }
 
     let opened = tauri::async_runtime::block_on(async {
         let db = db::Db::open(&db_path).await?;
@@ -162,6 +174,46 @@ mod tests {
         assert!(dir.join("catwalk.db").is_file());
         assert!(state.thumb_dir.is_dir() && state.decode_dir.is_dir());
 
+        tauri::async_runtime::block_on(async { state.db.lock().await.pool.close().await });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A cache write killed before its rename leaves a temp file that nothing
+    /// else would ever delete, so startup clears the old ones.
+    #[test]
+    fn startup_clears_temp_files_left_by_interrupted_cache_writes() {
+        let dir = std::env::temp_dir().join(format!("catwalk-startup-{}", uuid::Uuid::new_v4()));
+        let id = uuid::Uuid::new_v4();
+        let leftover = |sub: &str, name: &str, age: std::time::Duration| {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            let path = dir.join(sub).join(name);
+            std::fs::write(&path, b"partial").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+            path
+        };
+        let stale_decode = leftover("decodes", &format!(".abc.bin.{id}.tmp"), STALE_TEMP_AGE * 2);
+        let stale_thumb = leftover(
+            "thumbnails",
+            &format!(".abc.png.{id}.tmp"),
+            STALE_TEMP_AGE * 2,
+        );
+        let fresh = leftover(
+            "decodes",
+            &format!(".def.bin.{id}.tmp"),
+            std::time::Duration::ZERO,
+        );
+        let cached = leftover("decodes", "abc.bin", STALE_TEMP_AGE * 2);
+        let app = tauri::test::mock_app();
+
+        init_state(&app, &dir);
+
+        assert!(!stale_decode.exists() && !stale_thumb.exists());
+        assert!(fresh.exists(), "a write that may still be running is kept");
+        assert!(cached.exists(), "cache entries are never swept");
+
+        let state = app.try_state::<AppState>().unwrap();
         tauri::async_runtime::block_on(async { state.db.lock().await.pool.close().await });
         std::fs::remove_dir_all(&dir).ok();
     }

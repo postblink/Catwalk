@@ -295,7 +295,7 @@ pub async fn save_thumbnail(
         ));
     }
     let dest = state.thumb_dir.join(format!("{key}.png"));
-    std::fs::write(&dest, &png)?;
+    crate::atomic::write_atomic(&dest, &png)?;
 
     let dest_str = dest.to_string_lossy().into_owned();
     {
@@ -410,6 +410,6 @@ pub async fn save_cached_decode(
     }
     let key = decode_cache_key(&state, &model_id).await?;
     let dest = state.decode_dir.join(format!("{key}.bin"));
-    std::fs::write(&dest, &data)?;
+    crate::atomic::write_atomic(&dest, &data)?;
     Ok(())
 }

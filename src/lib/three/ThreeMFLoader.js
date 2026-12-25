@@ -20,7 +20,7 @@ import {
 	TextureLoader,
 	SRGBColorSpace
 } from 'three';
-import * as fflate from 'three/examples/jsm/libs/fflate.module.js';
+import { unzipBounded, ZipLimitError } from './boundedUnzip';
 import { decodePaintedTriangle } from './paint3mf';
 
 const COLOR_SPACE_3MF = SRGBColorSpace;
@@ -179,6 +179,18 @@ class ThreeMFLoader extends Loader {
 
 		}
 
+		// PATCH: the only archive entries loadDocument() and parsePalette() read.
+		function isLoadedEntry( name ) {
+
+			return /_rels\/.rels$/.test( name ) ||
+				/^3D\/_rels\/.*\.model\.rels$/.test( name ) ||
+				/^3D\/.*\.model$/.test( name ) ||
+				/^3D\/Textures?\/.*/.test( name ) ||
+				name === 'Metadata/project_settings.config' ||
+				name === 'Metadata/Slic3r_PE.config';
+
+		}
+
 		function loadDocument( data ) {
 
 			let zip = null;
@@ -198,9 +210,13 @@ class ThreeMFLoader extends Loader {
 
 			try {
 
-				zip = fflate.unzipSync( new Uint8Array( data ) );
+				// PATCH: inflate only the parts read below, under a size cap, so a
+				// zip bomb cannot exhaust memory.
+				zip = unzipBounded( new Uint8Array( data ), isLoadedEntry );
 
 			} catch ( e ) {
+
+				if ( e instanceof ZipLimitError ) throw e;
 
 				if ( e instanceof ReferenceError ) {
 

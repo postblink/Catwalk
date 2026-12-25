@@ -158,7 +158,7 @@ async fn restore_missing_thumbnail(
     if !dest.exists() {
         match threemf::read_thumbnail(&file.absolute_path) {
             Ok(Some(png)) => {
-                if let Err(e) = std::fs::write(&dest, png) {
+                if let Err(e) = crate::atomic::write_atomic(&dest, &png) {
                     tracing::warn!("failed to cache thumbnail for {}: {e}", file.filename);
                     return;
                 }
@@ -330,7 +330,7 @@ async fn store_threemf_metadata(
     if let Some(png) = &data.thumbnail_png {
         let dest = thumb_dir.join(format!("{byte_hash}.png"));
         if !dest.exists() {
-            std::fs::write(&dest, png)?;
+            crate::atomic::write_atomic(&dest, png)?;
         }
         thumb_path = Some(dest.to_string_lossy().into_owned());
     }
