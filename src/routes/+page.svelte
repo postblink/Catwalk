@@ -10,6 +10,8 @@
 
   let libraries = $state<Library[]>([]);
   let loading = $state(true);
+  // A library made on the welcome screen, to be scanned as soon as it opens.
+  let created = $state<string | null>(null);
   let loadError = $state<string | null>(null);
   let problem = $state<Problem | null>(null);
 
@@ -51,9 +53,14 @@
     </div>
   </div>
 {:else if libraries.length === 0}
-  <FirstLaunch onComplete={refresh} />
+  <FirstLaunch
+    onComplete={(library) => {
+      created = library?.id ?? null;
+      void refresh();
+    }}
+  />
 {:else}
-  <LibraryShell {libraries} />
+  <LibraryShell {libraries} scanOnOpen={created} onLibrariesChanged={refresh} />
 {/if}
 
 <UpdateNotice />

@@ -223,19 +223,32 @@ async fn upsert_file(
     // File is new or changed: compute byte hash.
     let byte_hash = hash_file(&file.absolute_path)?;
 
+    // Same contents with a new date, such as a library copied to another drive.
+    // Nothing to re-read, and re-tagging would bring back dismissed suggestions.
+    if let Some(row) = &existing {
+        if row.byte_hash.as_deref() == Some(byte_hash.as_str()) {
+            sqlx::query("UPDATE models SET modified_at = ? WHERE id = ?")
+                .bind(&modified_rfc)
+                .bind(&row.id)
+                .execute(pool)
+                .await?;
+            refresh_old_details(pool, row, file, thumb_dir).await;
+            restore_missing_thumbnail(pool, row, file, thumb_dir).await;
+            return Ok(Upsert::Unchanged);
+        }
+    }
+
     let (model_id, outcome) = if let Some(row) = existing {
-        // Previews are cached under the old contents' hash. If the contents
-        // changed, forget the old picture: a 3MF gets its new embedded preview
-        // just below, and the grid renders a fresh one for STL/OBJ.
+        // Previews are cached under the old contents' hash, so forget the old
+        // picture: a 3MF gets its new embedded preview just below, and the grid
+        // renders a fresh one for STL/OBJ.
         sqlx::query(
             "UPDATE models SET filename = ?, extension = ?, size_bytes = ?, \
-             thumbnail_path = CASE WHEN byte_hash IS ? THEN thumbnail_path ELSE NULL END, \
-             byte_hash = ?, modified_at = ?, indexed_at = datetime('now') WHERE id = ?",
+             thumbnail_path = NULL, byte_hash = ?, modified_at = ?, indexed_at = datetime('now') WHERE id = ?",
         )
         .bind(&file.filename)
         .bind(&file.extension)
         .bind(size)
-        .bind(&byte_hash)
         .bind(&byte_hash)
         .bind(&modified_rfc)
         .bind(&row.id)
@@ -835,7 +848,7 @@ mod tests {
             .await
             .unwrap();
         let touched = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
-        assert_eq!(touched.updated, 1);
+        assert_eq!(touched.unchanged, 1);
         let kept: Option<String> = sqlx::query_scalar("SELECT thumbnail_path FROM models")
             .fetch_one(&pool)
             .await

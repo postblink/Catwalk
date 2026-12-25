@@ -3,9 +3,9 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { FolderOpen, FolderPlus, Sparkles, ChevronRight, Upload } from "lucide-svelte";
   import LibraryBackup from "./LibraryBackup.svelte";
-  import type { SlicerCandidate } from "$lib/types";
+  import type { Library, SlicerCandidate } from "$lib/types";
 
-  let { onComplete }: { onComplete: () => void } = $props();
+  let { onComplete }: { onComplete: (created?: Library) => void } = $props();
 
   let mode = $state<"choose" | "create" | "import" | "detect" | "working">("choose");
   let error = $state<string | null>(null);
@@ -58,8 +58,7 @@
   async function createLibrary(name: string, root: string) {
     mode = "working";
     try {
-      await invoke("create_library", { name, rootPath: root });
-      onComplete();
+      onComplete(await invoke<Library>("create_library", { name, rootPath: root }));
     } catch (e) {
       error = String(e);
       mode = "choose";
@@ -215,5 +214,5 @@
 </div>
 
 {#if showBackup}
-  <LibraryBackup onClose={() => (showBackup = false)} onRestored={onComplete} />
+  <LibraryBackup onClose={() => (showBackup = false)} onRestored={() => onComplete()} />
 {/if}
