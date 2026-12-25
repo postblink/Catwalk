@@ -21,7 +21,7 @@ pub struct DiscoveredFile {
 pub struct Walk {
     pub files: Vec<DiscoveredFile>,
     /// Files or folders that could not be read. When this is non-zero the walk
-    /// is incomplete, so a missing path is not proof that the file is gone.
+    /// is incomplete, so an unseen path is not proof that the file is gone.
     pub unreadable: usize,
 }
 

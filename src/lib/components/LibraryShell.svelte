@@ -4,6 +4,7 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { Library, DatabaseBackup, CircleArrowUp, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import { confirm } from "@tauri-apps/plugin-dialog";
   import type {
     Library as Lib,
     ModelRow,
@@ -51,6 +52,9 @@
   let scanning = $state(false);
   let progress = $state<ScanProgress | null>(null);
   let lastResult = $state<ScanResult | null>(null);
+  let scanError = $state<string | null>(null);
+  // Counted over the whole library, so a search or tag filter can't hide it.
+  let missingCount = $state(0);
   let showBackup = $state(false);
 
   let unlistenProgress: UnlistenFn | null = null;
@@ -93,6 +97,34 @@
     } catch (e) {
       console.error("failed to queue library for warming", e);
     }
+  }
+
+  async function loadMissingCount(libraryId: string) {
+    try {
+      const count = await invoke<number>("count_missing_models", { libraryId });
+      if (active?.id === libraryId) missingCount = count;
+    } catch (e) {
+      console.error("failed to count missing models", e);
+    }
+  }
+
+  // The only way a missing model leaves the library. Everything else keeps it.
+  async function removeMissing() {
+    if (!active) return;
+    const id = active.id;
+    const models = missingCount === 1 ? "1 missing model" : `${missingCount} missing models`;
+    const ok = await confirm(
+      `Remove ${models} from Catwalk, including tags? This can't be undone. If a drive isn't connected, cancel and reconnect it instead.`,
+      { title: "Remove missing models", kind: "warning", okLabel: "Remove", cancelLabel: "Cancel" },
+    );
+    if (!ok) return;
+    try {
+      await invoke("remove_missing_models", { libraryId: id });
+      scanError = null;
+    } catch (e) {
+      scanError = String(e);
+    }
+    await Promise.all([loadModels(id), loadTags(id), loadMissingCount(id)]);
   }
 
   // Debounce search input so we don't query the DB on every keystroke.
@@ -202,15 +234,17 @@
     if (!active || scanning) return;
     scanning = true;
     lastResult = null;
+    scanError = null;
     try {
       await invoke<ScanResult>("scan_library", { libraryId: active.id });
     } catch (e) {
       console.error("scan failed", e);
+      scanError = String(e);
     } finally {
       scanning = false;
       progress = null;
       const scanned = active;
-      await Promise.all([loadModels(scanned.id), loadTags(scanned.id)]);
+      await Promise.all([loadModels(scanned.id), loadTags(scanned.id), loadMissingCount(scanned.id)]);
       // Auto-warm the decode cache in the background now that the scan settled.
       warmActiveLibrary(scanned.id);
     }
@@ -228,8 +262,11 @@
       selectedTagId = null;
       searchQuery = "";
       stopWarming(); // drop the previous library's warm queue
+      scanError = null;
+      missingCount = 0;
       loadModels(lib.id);
       loadTags(lib.id);
+      loadMissingCount(lib.id);
     });
   });
 
@@ -435,9 +472,9 @@
           <div class="text-xs text-muted">
             {models.length} model{models.length === 1 ? "" : "s"}
             {#if lastResult}
-              · +{lastResult.added} ~{lastResult.updated} −{lastResult.removed}
+              · {lastResult.added} new, {lastResult.updated} changed{#if lastResult.moved > 0}, {lastResult.moved} moved{/if}
               {#if lastResult.unreadable > 0}
-                <span class="text-warning" title="Some files or folders could not be read. Nothing was removed from the index this scan.">
+                <span class="text-warning" title="Some files or folders could not be read, so they were skipped.">
                   · {lastResult.unreadable} unreadable
                 </span>
               {/if}
@@ -516,6 +553,27 @@
             reconnect the drive. Your tags and collections are safe either way.
           </p>
         </div>
+      </div>
+    {/if}
+
+    {#if scanError}
+      <div class="flex items-start gap-3 border-b border-danger/40 bg-danger/10 px-6 py-3 text-sm" role="alert">
+        <AlertTriangle size={16} class="mt-0.5 shrink-0 text-danger" />
+        <p class="flex-1 text-fg">That didn't work: {scanError}</p>
+        <button class="text-muted hover:text-fg" aria-label="Dismiss" onclick={() => (scanError = null)}><X size={14} /></button>
+      </div>
+    {/if}
+
+    {#if missingCount > 0 && active?.root_exists !== false}
+      <div class="flex items-start gap-3 border-b border-warning/30 bg-warning/10 px-6 py-3 text-sm" role="status">
+        <AlertTriangle size={16} class="mt-0.5 shrink-0 text-warning" />
+        <p class="flex-1 text-fg">
+          {missingCount === 1 ? "1 model's file is" : `${missingCount} models' files are`} missing. Tags are kept. If a
+          drive isn't connected, reconnect it and scan again.
+        </p>
+        <button class="shrink-0 rounded-md border border-border px-2 py-1 text-xs hover:bg-surface-overlay" onclick={removeMissing}>
+          Remove missing…
+        </button>
       </div>
     {/if}
 

@@ -4,6 +4,8 @@ use sqlx::SqlitePool;
 use std::path::Path;
 use std::str::FromStr;
 
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 pub struct Db {
     pub pool: SqlitePool,
 }
@@ -21,9 +23,44 @@ impl Db {
             .connect_with(options)
             .await?;
 
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        back_up_before_upgrade(&pool, path).await;
+        MIGRATOR.run(&pool).await?;
 
         Ok(Self { pool })
+    }
+}
+
+/// Copy the database next to itself before a newer schema is applied, as
+/// `catwalk.db.before-v<schema>`. A failed copy is logged rather than blocking
+/// startup: each migration is a transaction, so it can't half-apply.
+async fn back_up_before_upgrade(pool: &SqlitePool, path: &Path) {
+    let latest = MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
+    // Errors on a brand new database, which has nothing to back up.
+    let applied: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(None);
+    if !applied.is_some_and(|version| version < latest) {
+        return;
+    }
+
+    let mut dest = path.as_os_str().to_owned();
+    dest.push(format!(".before-v{latest}"));
+    let mut temp = dest.clone();
+    temp.push(".tmp");
+    // VACUUM INTO refuses to overwrite, and a leftover copy would be partial.
+    std::fs::remove_file(&temp).ok();
+    let copied = sqlx::query("VACUUM INTO ?")
+        .bind(temp.to_string_lossy().into_owned())
+        .execute(pool)
+        .await;
+    match copied {
+        Ok(_) => {
+            if let Err(e) = std::fs::rename(&temp, &dest) {
+                tracing::error!("failed to keep the pre-upgrade backup: {e}");
+            }
+        }
+        Err(e) => tracing::error!("failed to back up before upgrading: {e}"),
     }
 }
 
@@ -49,4 +86,71 @@ pub(crate) async fn memory_pool() -> SqlitePool {
         .await
         .expect("run migrations");
     pool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upgrade_keeps_data_and_leaves_a_backup() {
+        let dir = std::env::temp_dir().join(format!("catwalk-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catwalk.db");
+        let backup = dir.join("catwalk.db.before-v2");
+
+        // A database as v0.1.0 left it: only the first migration applied.
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let old = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        let first = sqlx::migrate::Migrator {
+            migrations: MIGRATOR
+                .iter()
+                .filter(|m| m.version == 1)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        first.run(&old).await.unwrap();
+        sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES ('l', 'Old', '/old')")
+            .execute(&old)
+            .await
+            .unwrap();
+        old.close().await;
+
+        let db = Db::open(&path).await.unwrap();
+        let name: String = sqlx::query_scalar("SELECT name FROM libraries")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(name, "Old");
+        db.pool.close().await;
+
+        let copy = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&backup))
+            .await
+            .unwrap();
+        let (name, version): (String, i64) = sqlx::query_as(
+            "SELECT name, (SELECT MAX(version) FROM _sqlx_migrations) FROM libraries",
+        )
+        .fetch_one(&copy)
+        .await
+        .unwrap();
+        assert_eq!((name.as_str(), version), ("Old", 1));
+        copy.close().await;
+
+        // Nothing to upgrade the second time, and none for a new database.
+        std::fs::remove_file(&backup).unwrap();
+        Db::open(&path).await.unwrap().pool.close().await;
+        assert!(!backup.exists());
+        let fresh = dir.join("fresh.db");
+        Db::open(&fresh).await.unwrap().pool.close().await;
+        assert!(!dir.join("fresh.db.before-v2").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

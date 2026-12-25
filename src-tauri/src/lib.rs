@@ -110,6 +110,8 @@ pub fn run() {
             slicers::detect_slicer_libraries,
             models::list_models,
             models::scan_library,
+            models::count_missing_models,
+            models::remove_missing_models,
             models::read_model_file,
             models::read_thumbnail,
             models::save_thumbnail,
