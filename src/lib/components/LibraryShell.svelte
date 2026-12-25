@@ -55,6 +55,9 @@
 
   let tags = $state<TagCount[]>([]);
   let selectedTagId = $state<string | null>(null);
+  // Show only models with no tags. Never on together with a selected tag.
+  let untaggedOnly = $state(false);
+  let untaggedCount = $state(0);
 
   let searchQuery = $state("");
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -87,6 +90,7 @@
       const rows = await invoke<ModelRow[]>("list_models", {
         libraryId,
         tagId: selectedTagId,
+        untagged: untaggedOnly,
         query: searchQuery.trim() || null,
       });
       if (seq !== loadSeq) return; // a newer load superseded this one
@@ -162,24 +166,37 @@
   // Back to the whole library, whatever was narrowing it.
   function showAll() {
     selectedTagId = null;
+    untaggedOnly = false;
     selectedIds = [];
     clearSearch();
   }
 
   // True when the grid is narrowed by a search or tag, so an empty result can
   // explain itself rather than implying the library is unindexed.
-  const filtersActive = $derived(searchQuery.trim().length > 0 || selectedTagId !== null);
+  const filtersActive = $derived(searchQuery.trim().length > 0 || selectedTagId !== null || untaggedOnly);
 
   async function loadTags(libraryId: string) {
     try {
-      tags = await invoke<TagCount[]>("list_tags", { libraryId });
+      [tags, untaggedCount] = await Promise.all([
+        invoke<TagCount[]>("list_tags", { libraryId }),
+        invoke<number>("count_untagged_models", { libraryId }),
+      ]);
     } catch {
       tags = [];
+      untaggedCount = 0;
     }
   }
 
   function toggleTag(id: string) {
     selectedTagId = selectedTagId === id ? null : id;
+    untaggedOnly = false;
+    selectedIds = [];
+    if (active) loadModels(active.id);
+  }
+
+  function toggleUntagged() {
+    untaggedOnly = !untaggedOnly;
+    selectedTagId = null;
     selectedIds = [];
     if (active) loadModels(active.id);
   }
@@ -209,7 +226,7 @@
   async function saveCollection() {
     const name = newCollectionName.trim();
     if (!name) return;
-    const payload: SavedSearch = { q: searchQuery.trim(), tagId: selectedTagId };
+    const payload: SavedSearch = { q: searchQuery.trim(), tagId: selectedTagId, untagged: untaggedOnly };
     try {
       const created = await invoke<SmartCollection>("create_collection", {
         name,
@@ -235,6 +252,7 @@
     }
     searchQuery = parsed.q ?? "";
     selectedTagId = parsed.tagId ?? null;
+    untaggedOnly = parsed.untagged === true && selectedTagId === null;
     selectedIds = [];
     if (searchTimer) clearTimeout(searchTimer);
     if (active) loadModels(active.id);
@@ -258,6 +276,7 @@
     // Taking a tag off its last model drops it from the sidebar. Filtering by
     // it any longer would show an empty library with no sign of why.
     if (selectedTagId && !tags.some((t) => t.id === selectedTagId)) selectedTagId = null;
+    if (untaggedCount === 0) untaggedOnly = false;
     await loadModels(id);
   }
 
@@ -327,6 +346,7 @@
     untrack(() => {
       selectedIds = [];
       selectedTagId = null;
+      untaggedOnly = false;
       searchQuery = "";
       stopWarming(); // drop the previous library's warm queue
       actionError = null;
@@ -405,10 +425,10 @@
       {/each}
       <div class="mt-4 flex items-center justify-between px-2 py-1">
         <span class="text-xs uppercase tracking-wider text-muted">Tags</span>
-        {#if selectedTagId}
+        {#if selectedTagId || untaggedOnly}
           <button
             class="flex items-center gap-0.5 text-xs text-muted hover:text-fg"
-            onclick={() => toggleTag(selectedTagId!)}
+            onclick={() => (selectedTagId ? toggleTag(selectedTagId) : toggleUntagged())}
             title="Clear filter"
           >
             <X size={11} /> Clear
@@ -421,6 +441,16 @@
       >
         <Box size={14} class="-mx-[3px] shrink-0" /> All models
       </button>
+      {#if untaggedCount > 0}
+        <button
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-overlay {untaggedOnly ? 'bg-surface-overlay text-fg' : 'text-muted'}"
+          onclick={toggleUntagged}
+        >
+          <span class="size-2 shrink-0 rounded-full border border-current"></span>
+          <span class="truncate">Untagged</span>
+          <span class="ml-auto shrink-0 text-xs text-muted">{untaggedCount}</span>
+        </button>
+      {/if}
       {#if tags.length === 0}
         <div class="px-2 py-1 text-sm text-muted">No tags yet</div>
       {:else}

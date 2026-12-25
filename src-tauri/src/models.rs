@@ -59,17 +59,29 @@ pub async fn get_model_metadata(
     Ok(row)
 }
 
-/// List models in a library, optionally filtered by a tag and/or a free-text
-/// query (case-insensitive substring of the filename or relative path), ordered
-/// by filename.
+/// List models in a library, optionally filtered by a tag (or by having none)
+/// and/or a free-text query (case-insensitive substring of the filename or
+/// relative path), ordered by filename.
 #[tauri::command]
 pub async fn list_models(
     state: State<'_, AppState>,
     library_id: String,
     tag_id: Option<String>,
+    untagged: Option<bool>,
     query: Option<String>,
 ) -> AppResult<Vec<ModelRow>> {
     let db = state.db.lock().await;
+    let untagged = untagged.unwrap_or(false);
+    list_models_in(&db.pool, &library_id, tag_id.as_deref(), untagged, query).await
+}
+
+async fn list_models_in(
+    pool: &sqlx::SqlitePool,
+    library_id: &str,
+    tag_id: Option<&str>,
+    untagged: bool,
+    query: Option<String>,
+) -> AppResult<Vec<ModelRow>> {
     // Turn a non-empty query into a LIKE pattern, escaping the LIKE wildcards so a
     // literal `%` or `_` in the search text matches itself.
     let like = query
@@ -97,14 +109,38 @@ pub async fn list_models(
          )) \
          AND (?3 IS NULL OR m.filename LIKE ?3 ESCAPE '\\' \
               OR m.relative_path LIKE ?3 ESCAPE '\\') \
+         AND (NOT ?4 OR NOT EXISTS ( \
+             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id \
+         )) \
          ORDER BY m.filename COLLATE NOCASE ASC",
     )
-    .bind(&library_id)
-    .bind(&tag_id)
+    .bind(library_id)
+    .bind(tag_id)
     .bind(&like)
-    .fetch_all(&db.pool)
+    .bind(untagged)
+    .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// How many of a library's models have no tags, not even a suggested one.
+#[tauri::command]
+pub async fn count_untagged_models(
+    state: State<'_, AppState>,
+    library_id: String,
+) -> AppResult<i64> {
+    let db = state.db.lock().await;
+    count_untagged_in(&db.pool, &library_id).await
+}
+
+async fn count_untagged_in(pool: &sqlx::SqlitePool, library_id: &str) -> AppResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM models m WHERE m.library_id = ? \
+         AND NOT EXISTS (SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id)",
+    )
+    .bind(library_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Maximum file size we'll stream to the frontend viewer (256 MiB).
@@ -415,4 +451,64 @@ pub async fn save_cached_decode(
     let dest = state.decode_dir.join(format!("{key}.bin"));
     crate::atomic::write_atomic(&dest, &data)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn untagged_models_can_be_listed_and_counted() {
+        let pool = crate::db::memory_pool().await;
+        for lib in ["lib", "other"] {
+            sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES (?1, ?1, '/' || ?1)")
+                .bind(lib)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for (id, lib) in [
+            ("bare", "lib"),
+            ("bare too", "lib"),
+            ("tagged", "lib"),
+            ("suggested", "lib"),
+            ("elsewhere", "other"),
+        ] {
+            sqlx::query(
+                "INSERT INTO models (id, library_id, relative_path, filename, extension, size_bytes, modified_at) \
+                 VALUES (?1, ?2, ?1, ?1, 'stl', 1, 'now')",
+            )
+            .bind(id)
+            .bind(lib)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO tags (id, name) VALUES ('t', 't')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO model_tags (model_id, tag_id, confirmed) \
+             VALUES ('tagged', 't', 1), ('suggested', 't', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let names = |rows: Vec<ModelRow>| -> Vec<String> {
+            rows.into_iter().map(|row| row.filename).collect()
+        };
+        let untagged = list_models_in(&pool, "lib", None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(names(untagged), ["bare", "bare too"]);
+        let searched = list_models_in(&pool, "lib", None, true, Some("too".into())).await;
+        assert_eq!(names(searched.unwrap()), ["bare too"]);
+        let all = list_models_in(&pool, "lib", None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(count_untagged_in(&pool, "lib").await.unwrap(), 2);
+    }
 }
