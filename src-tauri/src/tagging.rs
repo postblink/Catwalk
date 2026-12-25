@@ -4,7 +4,7 @@
 //!   type, slicer from the 3MF flavor, size from the bounding box, poly count,
 //!   and source from a download URL.
 //! - **Tier 2** is filename keyword matching against the vocabulary aliases
-//!   (word-boundary, case-insensitive) — lower confidence.
+//!   (word-boundary, case-insensitive, longest phrase wins) — lower confidence.
 //!
 //! Both tiers are written as *unconfirmed suggestions* (`confirmed = 0`) and
 //! never clobber an existing assignment (manual or already-confirmed), so a
@@ -113,12 +113,8 @@ pub fn auto_tag(input: &AutoTagInput) -> Vec<TagAssignment> {
     }
 
     // ---- Tier 2: filename keyword matching (all categories) ----
-    let stem = file_stem(input.filename);
-    let hay = padded(&stem);
-    for t in &v.tags {
-        if t.aliases.iter().any(|a| word_match(&hay, a)) {
-            push(&mut out, &mut seen, &t.id, "auto-tier2", 0.6);
-        }
+    for id in filename_tags(input.filename) {
+        push(&mut out, &mut seen, id, "auto-tier2", 0.6);
     }
 
     out
@@ -152,7 +148,93 @@ pub async fn apply_auto_tags(
     Ok(applied)
 }
 
+/// Drop filename suggestions that the current vocabulary no longer makes.
+///
+/// A scan skips files that haven't changed, so a wrong guess would otherwise
+/// outlive the rule behind it. Runs once per vocabulary version. Tags that were
+/// added or accepted by hand are never touched, and nothing is added, so a
+/// dismissed suggestion stays dismissed.
+pub async fn drop_outdated_suggestions(pool: &SqlitePool) -> AppResult<usize> {
+    const KEY: &str = "tag_vocabulary_version";
+    let current = vocab().version.to_string();
+    let checked: Option<String> =
+        sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+            .bind(KEY)
+            .fetch_optional(pool)
+            .await?;
+    if checked.as_deref() == Some(current.as_str()) {
+        return Ok(0);
+    }
+
+    let suggestions: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT mt.model_id, mt.tag_id, m.filename \
+         FROM model_tags mt JOIN models m ON m.id = mt.model_id \
+         WHERE mt.source = 'auto-tier2' AND mt.confirmed = 0",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let mut dropped = 0;
+    for (model_id, tag_id, filename) in suggestions {
+        if filename_tags(&filename).contains(&tag_id.as_str()) {
+            continue;
+        }
+        sqlx::query("DELETE FROM model_tags WHERE model_id = ? AND tag_id = ?")
+            .bind(model_id)
+            .bind(tag_id)
+            .execute(&mut *tx)
+            .await?;
+        dropped += 1;
+    }
+    sqlx::query(
+        "INSERT INTO app_settings (key, value) VALUES (?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(KEY)
+    .bind(current)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(dropped)
+}
+
 // ---- Matching helpers ----
+
+/// Vocabulary tags whose words appear in a filename.
+///
+/// A phrase inside a longer one that also matched doesn't count: "no supports"
+/// isn't about supports, and an "A1 mini" isn't a miniature.
+fn filename_tags(filename: &str) -> Vec<&'static str> {
+    let hay = padded(&file_stem(filename));
+    let words: Vec<&str> = hay.split_whitespace().collect();
+    let mut matches: Vec<(usize, usize, &'static str)> = Vec::new(); // start, end, tag
+    for tag in &vocab().tags {
+        for alias in &tag.aliases {
+            let alias = padded(alias);
+            let phrase: Vec<&str> = alias.split_whitespace().collect();
+            if phrase.is_empty() {
+                continue;
+            }
+            for (start, window) in words.windows(phrase.len()).enumerate() {
+                if window == phrase {
+                    matches.push((start, start + phrase.len(), &tag.id));
+                }
+            }
+        }
+    }
+    let inside_a_longer_one = |&(start, end, _): &(usize, usize, &str)| {
+        matches
+            .iter()
+            .any(|&(s, e, _)| s <= start && end <= e && e - s > end - start)
+    };
+    let mut ids: Vec<&'static str> = Vec::new();
+    for found in &matches {
+        if !inside_a_longer_one(found) && !ids.contains(&found.2) {
+            ids.push(found.2);
+        }
+    }
+    ids
+}
 
 fn push(
     out: &mut Vec<TagAssignment>,
@@ -274,6 +356,102 @@ mod tests {
         };
         let ids: Vec<String> = auto_tag(&input).into_iter().map(|t| t.tag_id).collect();
         assert!(!ids.contains(&"material-abs".to_string()));
+    }
+
+    #[test]
+    fn filenames_get_the_tags_they_name_and_no_others() {
+        for (filename, expected) in [
+            // Used to be a Prusa Mini, and Tiny as well.
+            ("goblin_mini.stl", vec!["category-miniature"]),
+            ("prusa_mini_feet.stl", vec!["printer-prusa-mini"]),
+            ("A1 mini riser.stl", vec!["printer-bambu-a1"]),
+            // Used to be a Voron.
+            ("part_2_4.stl", vec![]),
+            ("widget v0.stl", vec![]),
+            // Used to be suggested both ways at once.
+            ("boat_no_supports.stl", vec!["attr-no-supports"]),
+            ("vase mode lamp.stl", vec!["attr-vase-mode"]),
+            ("tool holder.stl", vec!["category-organization"]),
+            // The words around a longer phrase still count.
+            (
+                "mini tool holder.stl",
+                vec!["category-miniature", "category-organization"],
+            ),
+            // A printer brand isn't a slicer, and most cases aren't electronics.
+            ("Prusa MK4 fan duct.stl", vec!["printer-prusa-mk4"]),
+            ("glasses case.stl", vec![]),
+            ("spacer 32mm.stl", vec![]),
+        ] {
+            assert_eq!(filename_tags(filename), expected, "{filename}");
+        }
+    }
+
+    #[tokio::test]
+    async fn outdated_guesses_go_once_and_curated_tags_stay() {
+        let pool = crate::db::memory_pool().await;
+        seed_vocabulary(&pool).await.unwrap();
+        sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES ('lib', 'lib', '/x')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for file in ["goblin_mini.stl", "accepted_mini.stl"] {
+            sqlx::query(
+                "INSERT INTO models (id, library_id, relative_path, filename, extension, size_bytes, modified_at) \
+                 VALUES (?1, 'lib', ?1, ?1, 'stl', 1, 'now')",
+            )
+            .bind(file)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let add = |file: &'static str, tag: &'static str, source: &'static str, confirmed: i64| {
+            sqlx::query(
+                "INSERT INTO model_tags (model_id, tag_id, source, confirmed) VALUES (?, ?, ?, ?)",
+            )
+            .bind(file)
+            .bind(tag)
+            .bind(source)
+            .bind(confirmed)
+            .execute(&pool)
+        };
+        add("goblin_mini.stl", "category-miniature", "auto-tier2", 0)
+            .await
+            .unwrap();
+        add("goblin_mini.stl", "printer-prusa-mini", "auto-tier2", 0)
+            .await
+            .unwrap();
+        add("goblin_mini.stl", "attr-tiny", "auto-tier1", 0)
+            .await
+            .unwrap();
+        add("goblin_mini.stl", "printer-voron", "manual", 1)
+            .await
+            .unwrap();
+        add("accepted_mini.stl", "printer-prusa-mini", "auto-tier2", 1)
+            .await
+            .unwrap();
+
+        assert_eq!(drop_outdated_suggestions(&pool).await.unwrap(), 1);
+        let left: Vec<(String, String)> =
+            sqlx::query_as("SELECT model_id, tag_id FROM model_tags ORDER BY model_id, tag_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let left: Vec<(&str, &str)> = left.iter().map(|(m, t)| (&**m, &**t)).collect();
+        assert_eq!(
+            left,
+            [
+                ("accepted_mini.stl", "printer-prusa-mini"),
+                ("goblin_mini.stl", "attr-tiny"),
+                ("goblin_mini.stl", "category-miniature"),
+                ("goblin_mini.stl", "printer-voron"),
+            ]
+        );
+
+        // Once per version: later launches don't look again.
+        add("goblin_mini.stl", "printer-prusa-mini", "auto-tier2", 0)
+            .await
+            .unwrap();
+        assert_eq!(drop_outdated_suggestions(&pool).await.unwrap(), 0);
     }
 
     /// A tag the user made by hand can share its name with a vocabulary entry

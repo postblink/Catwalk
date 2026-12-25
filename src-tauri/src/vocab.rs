@@ -27,7 +27,7 @@ pub struct Heuristics {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Vocab {
-    #[allow(dead_code)] // present for forward-compat / schema migrations
+    /// Raised when earlier filename suggestions should be checked again.
     pub version: u32,
     pub tags: Vec<VocabTag>,
     pub heuristics: Heuristics,
