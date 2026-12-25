@@ -446,38 +446,35 @@ struct IndexedPath {
     relative_path: String,
     filename: String,
     size_bytes: i64,
+    modified_at: String,
     byte_hash: Option<String>,
 }
 
-/// Rows whose file is no longer at its recorded path.
-///
-/// Not having seen a path during the walk isn't proof: its folder may have been
-/// unreadable. A row only counts as gone when the filesystem says so.
-async fn rows_without_files(
-    pool: &SqlitePool,
-    library_id: &str,
-    root: &Path,
-    seen: &HashSet<String>,
-) -> AppResult<Vec<IndexedPath>> {
-    let rows: Vec<IndexedPath> = sqlx::query_as(
-        "SELECT id, relative_path, filename, size_bytes, byte_hash FROM models \
+async fn indexed_paths(pool: &SqlitePool, library_id: &str) -> AppResult<Vec<IndexedPath>> {
+    Ok(sqlx::query_as(
+        "SELECT id, relative_path, filename, size_bytes, modified_at, byte_hash FROM models \
          WHERE library_id = ? ORDER BY relative_path",
     )
     .bind(library_id)
     .fetch_all(pool)
-    .await?;
+    .await?)
+}
 
+/// Keep the rows whose file is no longer at its recorded path.
+///
+/// Not having seen a path during the walk isn't proof: its folder may have been
+/// unreadable. A row only counts as gone when the filesystem says so.
+fn without_files(rows: Vec<IndexedPath>, root: &Path, seen: &HashSet<String>) -> Vec<IndexedPath> {
     // On a case-insensitive disk, renaming a.stl to A.stl leaves the old path
     // still answering, so compare against what the walk actually listed.
     let seen_lower: HashSet<String> = seen.iter().map(|p| p.to_lowercase()).collect();
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .filter(|row| !seen.contains(&row.relative_path))
         .filter(|row| {
             seen_lower.contains(&row.relative_path.to_lowercase())
                 || is_gone(&root.join(&row.relative_path))
         })
-        .collect())
+        .collect()
 }
 
 fn is_gone(path: &Path) -> bool {
@@ -488,13 +485,95 @@ fn is_gone(path: &Path) -> bool {
     }
 }
 
+/// Only a run of thousands of files that each moved up one name, with the last
+/// one overwritten, gets anywhere near this.
+const MAX_PAIRING_ROUNDS: usize = 500;
+
+/// Decide which models moved to which files, as (model, file) positions.
+///
+/// `gone` models have no file at their old path. `replaced` ones do, but with
+/// different contents, and follow `gone` in the numbering. `files` are the
+/// files at new paths and at the paths of `replaced` models, with their hashes.
+///
+/// Matching contents aren't enough when a name is still in use. Back up a file
+/// and edit the original, and the backup has the old contents, but the tags
+/// belong with the original. So a model only gives up a name that another model
+/// takes over, and only takes one over that is being given up. That covers
+/// files that swapped names or each moved up one.
+fn pair_moves(
+    gone: &[IndexedPath],
+    replaced: &[IndexedPath],
+    files: &[(&DiscoveredFile, String)],
+) -> Vec<(usize, usize)> {
+    let model = |m: usize| gone.get(m).unwrap_or_else(|| &replaced[m - gone.len()]);
+    let mut by_hash: HashMap<&str, Vec<usize>> = HashMap::new();
+    for m in 0..gone.len() + replaced.len() {
+        if let Some(hash) = model(m).byte_hash.as_deref() {
+            by_hash.entry(hash).or_default().push(m);
+        }
+    }
+    let holder: HashMap<&str, usize> = replaced
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.relative_path.as_str(), gone.len() + i))
+        .collect();
+    let holder_of = |f: usize| holder.get(files[f].0.relative_path.as_str()).copied();
+
+    // Pair by contents, drop the pairs that break the rule, and try again
+    // without them until none do. Each round rules out at least one pair.
+    let mut refused: HashSet<(usize, usize)> = HashSet::new();
+    let mut target: HashMap<usize, usize> = HashMap::new(); // model -> file
+    for _ in 0..MAX_PAIRING_ROUNDS {
+        target.clear();
+        let mut taken: HashSet<usize> = HashSet::new();
+        // Among identical files, prefer one that completes a swap, then one
+        // that kept its filename.
+        for pass in 0..3 {
+            for (f, (file, hash)) in files.iter().enumerate() {
+                if taken.contains(&f) || (pass == 0 && holder_of(f).is_none()) {
+                    continue;
+                }
+                let found = by_hash.get(hash.as_str()).and_then(|models| {
+                    models.iter().copied().find(|&m| {
+                        !target.contains_key(&m)
+                            && !refused.contains(&(m, f))
+                            && (pass != 1 || model(m).filename == file.filename)
+                    })
+                });
+                if let Some(m) = found {
+                    target.insert(m, f);
+                    taken.insert(f);
+                }
+            }
+        }
+
+        let filled: HashSet<usize> = taken.iter().filter_map(|&f| holder_of(f)).collect();
+        let broken: Vec<(usize, usize)> = target
+            .iter()
+            .map(|(&m, &f)| (m, f))
+            .filter(|&(m, f)| {
+                let name_left_empty = m >= gone.len() && !filled.contains(&m);
+                let name_not_given_up = holder_of(f).is_some_and(|h| !target.contains_key(&h));
+                name_left_empty || name_not_given_up
+            })
+            .collect();
+        if broken.is_empty() {
+            return target.into_iter().collect();
+        }
+        refused.extend(broken);
+    }
+    // Too tangled to be worth the wait. Keep the plain moves, from a name no
+    // longer in use to one that wasn't, which are right whatever the rest does.
+    target.retain(|&m, &mut f| m < gone.len() && holder_of(f).is_none());
+    target.into_iter().collect()
+}
+
 /// Point existing rows at files that were renamed or moved inside the library,
 /// so their tags and notes follow. Returns how many were matched.
 ///
-/// A file at a new path is the same model when its contents match a row whose
-/// own file is gone. If several identical files moved, one that kept its
-/// filename is matched first, and each row is used once. A path that changed
-/// only in letter case is followed even if the contents changed too.
+/// A file is the same model when its contents match a row whose own file is
+/// gone or was swapped for another (see `pair_moves`). A path that changed only
+/// in letter case is followed even if the contents changed too.
 async fn follow_moved_files(
     pool: &SqlitePool,
     library_id: &str,
@@ -502,43 +581,69 @@ async fn follow_moved_files(
     discovered: &[DiscoveredFile],
     seen: &HashSet<String>,
 ) -> AppResult<usize> {
-    let mut gone = rows_without_files(pool, library_id, root, seen).await?;
-    if gone.is_empty() {
+    let on_disk: HashMap<&str, &DiscoveredFile> = discovered
+        .iter()
+        .map(|file| (file.relative_path.as_str(), file))
+        .collect();
+    let rows = indexed_paths(pool, library_id).await?;
+    let known: HashSet<String> = rows.iter().map(|row| row.relative_path.clone()).collect();
+    let (present, absent): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| seen.contains(&row.relative_path));
+    let gone = without_files(absent, root, seen);
+    let changed: Vec<IndexedPath> = present
+        .into_iter()
+        .filter(|row| {
+            let file = on_disk[row.relative_path.as_str()];
+            row.size_bytes != file.size_bytes as i64
+                || row.modified_at != file.modified.to_rfc3339()
+        })
+        .collect();
+    if gone.is_empty() && changed.is_empty() {
         return Ok(0);
     }
 
-    let known: HashSet<String> =
-        sqlx::query_scalar("SELECT relative_path FROM models WHERE library_id = ?")
-            .bind(library_id)
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
-    // Only hash new files that could match: a different size is a different file.
-    let gone_sizes: HashSet<i64> = gone.iter().map(|row| row.size_bytes).collect();
-    let mut arrivals: Vec<(&DiscoveredFile, String)> = Vec::new();
+    // Only hash files that could match: a different size is a different file.
+    let mut sizes: HashMap<i64, usize> = HashMap::new();
+    for row in gone.iter().chain(&changed) {
+        *sizes.entry(row.size_bytes).or_default() += 1;
+    }
+    let hash = |file: &DiscoveredFile| {
+        hash_file(&file.absolute_path)
+            .inspect_err(|e| tracing::warn!("failed to hash {}: {e}", file.relative_path))
+            .ok()
+    };
+    let mut files: Vec<(&DiscoveredFile, String)> = Vec::new();
     for file in discovered {
-        if known.contains(&file.relative_path) || !gone_sizes.contains(&(file.size_bytes as i64)) {
+        let size = file.size_bytes as i64;
+        if !known.contains(&file.relative_path) && sizes.contains_key(&size) {
+            files.extend(hash(file).map(|hash| (file, hash)));
+        }
+    }
+    let mut replaced: Vec<IndexedPath> = Vec::new();
+    for row in changed {
+        let file = on_disk[row.relative_path.as_str()];
+        let size = file.size_bytes as i64;
+        // Its own old size doesn't count: that would be the same model.
+        let others = sizes.get(&size).copied().unwrap_or(0) - usize::from(row.size_bytes == size);
+        if others == 0 || row.byte_hash.is_none() {
             continue;
         }
-        match hash_file(&file.absolute_path) {
-            Ok(hash) => arrivals.push((file, hash)),
-            Err(e) => tracing::warn!("failed to hash {}: {e}", file.relative_path),
+        if let Some(hash) = hash(file).filter(|hash| row.byte_hash.as_ref() != Some(hash)) {
+            files.push((file, hash));
+            replaced.push(row);
         }
     }
 
-    let mut matches: Vec<(String, &DiscoveredFile)> = Vec::new();
-    for same_name_only in [true, false] {
-        arrivals.retain(|(file, hash)| {
-            let found = gone.iter().position(|row| {
-                row.byte_hash.as_deref() == Some(hash.as_str())
-                    && (!same_name_only || row.filename == file.filename)
-            });
-            let Some(at) = found else { return true };
-            matches.push((gone.remove(at).id, *file));
-            false
-        });
-    }
+    let pairs = pair_moves(&gone, &replaced, &files);
+    let followed: HashSet<usize> = pairs.iter().map(|&(m, _)| m).collect();
+    let matches: Vec<(String, &DiscoveredFile)> = pairs
+        .iter()
+        .map(|&(m, f)| {
+            let row = gone.get(m).unwrap_or_else(|| &replaced[m - gone.len()]);
+            (row.id.clone(), files[f].0)
+        })
+        .collect();
 
     // A path that differs only in letter case is still the same model when
     // the file was edited as well, which content can't show. On a
@@ -550,7 +655,9 @@ async fn follow_moved_files(
         .collect();
     let mut by_lowercase_path: HashMap<String, String> = gone
         .into_iter()
-        .map(|row| (row.relative_path.to_lowercase(), row.id))
+        .enumerate()
+        .filter(|(m, _)| !followed.contains(m))
+        .map(|(_, row)| (row.relative_path.to_lowercase(), row.id))
         .collect();
     let mut recased: Vec<(String, &DiscoveredFile)> = Vec::new();
     for file in discovered {
@@ -563,6 +670,14 @@ async fn follow_moved_files(
     }
 
     let mut tx = pool.begin().await?;
+    // Two rows can't share a path even for a moment, so step aside first. No
+    // file has a path like this one: they are all relative.
+    for (id, _) in &matches {
+        sqlx::query("UPDATE models SET relative_path = '/moving/' || id WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     for (id, file) in &matches {
         sqlx::query(
             "UPDATE models SET relative_path = ?, filename = ?, extension = ?, \
@@ -601,7 +716,7 @@ async fn update_missing(
     root: &Path,
     seen: &HashSet<String>,
 ) -> AppResult<usize> {
-    let gone = rows_without_files(pool, library_id, root, seen).await?;
+    let gone = without_files(indexed_paths(pool, library_id).await?, root, seen);
     let marked: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, relative_path FROM models \
          WHERE library_id = ? AND missing_since IS NOT NULL",
@@ -1097,6 +1212,152 @@ mod tests {
             .unwrap();
         scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
         assert_eq!(width().await, Some(99.0));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Three tagged files, each named after its contents, already scanned.
+    async fn tagged_trio() -> (SqlitePool, std::path::PathBuf, std::path::PathBuf, String) {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "a.obj", b"v 0 0 0\n");
+        write(&root, "b.obj", b"v 10 10 10\n");
+        write(&root, "c.obj", b"v 200 200 200\n");
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        for name in ["a.obj", "b.obj", "c.obj"] {
+            tag(&pool, name).await;
+        }
+        (pool, root, thumbs, lib_id)
+    }
+
+    fn rename(root: &Path, from: &str, to: &str) {
+        std::fs::rename(root.join(from), root.join(to)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn files_that_trade_names_keep_their_own_tags() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+
+        rename(&root, "a.obj", "spare");
+        rename(&root, "b.obj", "a.obj");
+        rename(&root, "spare", "b.obj");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!((r.moved, r.updated, r.added, r.missing), (2, 0, 0, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("b.obj", "a.obj", false),
+                row("a.obj", "b.obj", false),
+                row("c.obj", "c.obj", false),
+            ]
+        );
+
+        // All three move round one place.
+        rename(&root, "a.obj", "spare");
+        rename(&root, "b.obj", "a.obj");
+        rename(&root, "c.obj", "b.obj");
+        rename(&root, "spare", "c.obj");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!((r.moved, r.updated, r.added, r.missing), (3, 0, 0, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("a.obj", "a.obj", false),
+                row("c.obj", "b.obj", false),
+                row("b.obj", "c.obj", false),
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_name_handed_down_the_line_keeps_every_tag() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+
+        // The last one leaves for a new name and the others each move up.
+        std::fs::create_dir(root.join("old")).unwrap();
+        rename(&root, "c.obj", "old/c.obj");
+        rename(&root, "b.obj", "c.obj");
+        rename(&root, "a.obj", "b.obj");
+        // A stray copy must not draw the tags away from the real chain.
+        write(&root, "0 copy.obj", b"v 0 0 0\n");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.moved, r.updated, r.added, r.missing), (3, 0, 1, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("b.obj", "a.obj", false),
+                row("c.obj", "b.obj", false),
+                row("old/c.obj", "c.obj", false),
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn same_sized_files_that_trade_names_keep_their_own_tags() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        for (name, body, age) in [("a.obj", b"v 1 1 1\n", 100), ("b.obj", b"v 2 2 2\n", 200)] {
+            write(&root, name, body);
+            std::fs::File::options()
+                .write(true)
+                .open(root.join(name))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        tag(&pool, "a.obj").await;
+        tag(&pool, "b.obj").await;
+
+        rename(&root, "a.obj", "spare");
+        rename(&root, "b.obj", "a.obj");
+        rename(&root, "spare", "b.obj");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!(r.moved, 2);
+        assert_eq!(
+            tagged(&pool).await,
+            [row("b.obj", "a.obj", false), row("a.obj", "b.obj", false)]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A model only gives up its name when another model takes it over.
+    /// Otherwise the file was edited or replaced, and the tags belong with it.
+    #[tokio::test]
+    async fn editing_or_replacing_a_file_leaves_its_tags_in_place() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+
+        // Back up a file, then edit the original.
+        std::fs::copy(root.join("a.obj"), root.join("a backup.obj")).unwrap();
+        write(&root, "a.obj", b"v 0 0 0\nv 1 1 1\n");
+        // Copy one file over another.
+        std::fs::copy(root.join("b.obj"), root.join("c.obj")).unwrap();
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.moved, r.updated, r.added, r.missing), (0, 2, 1, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("a.obj", "a.obj", false),
+                row("b.obj", "b.obj", false),
+                row("c.obj", "c.obj", false),
+            ]
+        );
+
+        // Rename one file over another. The replaced name keeps its tags, and
+        // the other set waits on its missing entry instead of being lost.
+        rename(&root, "a.obj", "b.obj");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!((r.moved, r.updated, r.added, r.missing), (0, 1, 0, 1));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("a.obj", "a.obj", true),
+                row("b.obj", "b.obj", false),
+                row("c.obj", "c.obj", false),
+            ]
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }
