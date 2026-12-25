@@ -19,8 +19,7 @@ body:
     attributes:
       label: Operating system
       options:
-        - macOS (Apple Silicon)
-        - macOS (Intel)
+        - macOS
         - Windows
         - Linux
     validations:

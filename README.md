@@ -39,7 +39,7 @@ Model files end up across drives, download folders, and slicer exports. Seeing w
 
 Get the installer for your platform from the [releases page](../../releases). Builds are **unsigned**, so your OS will warn you the first time you launch Catwalk. That is expected. Follow the steps below:
 
-**macOS** — open the `.dmg` (`aarch64` for Apple Silicon, `x64` for Intel) and drag Catwalk to Applications. On first launch, right-click the app and choose **Open → Open** to bypass Gatekeeper. If it still refuses, clear the quarantine flag:
+**macOS** — Catwalk supports Macs with Apple silicon. Open the `aarch64` `.dmg` and drag Catwalk to Applications. macOS blocks the first launch: open **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**. If it still refuses, clear the quarantine flag:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Catwalk.app
@@ -91,7 +91,7 @@ cargo clippy --all-targets   # lints
 cargo fmt --all -- --check   # formatting
 ```
 
-Pull requests run the same checks in CI (`.github/workflows/ci.yml`).
+Pull requests run the same checks in CI (`.github/workflows/ci.yml`), with the Rust ones on Linux, Windows and macOS.
 
 > On Linux, the `tauri` script sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` and
 > `WEBKIT_DISABLE_COMPOSITING_MODE=1` to work around a WebKitGTK + GBM

@@ -1,8 +1,10 @@
 name: ci
 
-# Runs the existing test suites on every pull request and on pushes to main.
-# Nothing here publishes anything, so it only needs read access.
+# Runs the existing test suites on every pull request and on pushes to main,
+# and before a release is built. Nothing here publishes anything, so it only
+# needs read access.
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -44,9 +46,20 @@ jobs:
         run: pnpm test
 
   rust:
-    name: Rust (clippy, cargo test)
-    # Tauri 2 needs webkit2gtk 4.1, same runner as the release build.
-    runs-on: ubuntu-22.04
+    name: Rust on ${{ matrix.name }} (clippy, cargo test)
+    strategy:
+      fail-fast: false
+      matrix:
+        # Same runners as the release build.
+        include:
+          # Tauri 2 needs webkit2gtk 4.1.
+          - name: Linux
+            platform: ubuntu-22.04
+          - name: Windows
+            platform: windows-latest
+          - name: macOS
+            platform: macos-latest
+    runs-on: ${{ matrix.platform }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -54,6 +67,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux build dependencies
+        if: matrix.name == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -84,12 +98,9 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      # Informational for now: the current sources are not rustfmt-clean, and
-      # reformatting them would collide with unpushed local work. Drop
-      # continue-on-error once a format pass has landed on main.
-      - name: Format check (informational)
+      - name: Format check
+        if: matrix.name == 'Linux'
         working-directory: src-tauri
-        continue-on-error: true
         run: cargo fmt --all -- --check
 
       - name: Clippy
