@@ -136,7 +136,7 @@
     const id = active.id;
     const models = missingCount === 1 ? "1 missing model" : `${missingCount} missing models`;
     const ok = await confirm(
-      `Remove ${models} from Catwalk, including tags? This can't be undone. If a drive isn't connected, cancel and reconnect it instead.`,
+      `Remove ${models} from Catwalk, including tags? Tags are kept only where Catwalk has an identical copy of the file. This can't be undone. If a drive isn't connected, cancel and reconnect it instead.`,
       { title: "Remove missing models", kind: "warning", okLabel: "Remove", cancelLabel: "Cancel" },
     );
     if (!ok) return;
