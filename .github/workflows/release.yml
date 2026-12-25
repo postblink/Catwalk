@@ -16,17 +16,18 @@ permissions:
 # No dependency/build caches here on purpose: this workflow publishes release
 # artifacts, and a poisoned cache entry could end up inside a shipped installer.
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: checks
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Apple silicon
+          # Apple silicon only: there is no Intel Mac to test on.
           - platform: macos-latest
             args: "--target aarch64-apple-darwin"
-          # Intel macs
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
           # Tauri 2 needs webkit2gtk 4.1 → 22.04 is the supported LTS runner.
           - platform: ubuntu-22.04
             args: ""
@@ -62,7 +63,7 @@ jobs:
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || '' }}
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -85,8 +86,9 @@ jobs:
             **These builds are unsigned.** Catwalk has no code-signing certificate
             yet, so your OS will object the first time you open it:
 
-            - **macOS** — Gatekeeper will refuse outright. Right-click the app and
-              choose *Open*, then confirm. You only need to do this once.
+            - **macOS** (Apple silicon) — Gatekeeper will refuse outright. Open
+              *System Settings → Privacy & Security*, scroll down and choose
+              *Open Anyway*. You only need to do this once.
             - **Windows** — SmartScreen shows a blue warning. Click *More info*,
               then *Run anyway*.
             - **Linux** — no prompt; the AppImage just needs the execute bit.
@@ -95,7 +97,7 @@ jobs:
             folders you point it at and keeps its own index.
 
             See the README for what it does and how to report problems.
-          # Drafted so all four jobs finish uploading before anyone can download a
+          # Drafted so all three jobs finish uploading before anyone can download a
           # half-populated release. Review the assets, then publish from the UI.
           releaseDraft: true
           prerelease: false
