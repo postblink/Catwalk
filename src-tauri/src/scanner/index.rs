@@ -6,7 +6,7 @@ use crate::parsers::threemf;
 use crate::tagging;
 use serde::Serialize;
 use sqlx::SqlitePool;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -439,7 +439,8 @@ fn is_gone(path: &Path) -> bool {
 ///
 /// A file at a new path is the same model when its contents match a row whose
 /// own file is gone. If several identical files moved, one that kept its
-/// filename is matched first, and each row is used once.
+/// filename is matched first, and each row is used once. A path that changed
+/// only in letter case is followed even if the contents changed too.
 async fn follow_moved_files(
     pool: &SqlitePool,
     library_id: &str,
@@ -485,6 +486,28 @@ async fn follow_moved_files(
         });
     }
 
+    // A path that differs only in letter case is still the same model when
+    // the file was edited as well, which content can't show. On a
+    // case-insensitive disk the old path keeps answering, so a row left behind
+    // here could never be followed or removed.
+    let matched: HashSet<&str> = matches
+        .iter()
+        .map(|(_, file)| file.relative_path.as_str())
+        .collect();
+    let mut by_lowercase_path: HashMap<String, String> = gone
+        .into_iter()
+        .map(|row| (row.relative_path.to_lowercase(), row.id))
+        .collect();
+    let mut recased: Vec<(String, &DiscoveredFile)> = Vec::new();
+    for file in discovered {
+        if known.contains(&file.relative_path) || matched.contains(file.relative_path.as_str()) {
+            continue;
+        }
+        if let Some(id) = by_lowercase_path.remove(&file.relative_path.to_lowercase()) {
+            recased.push((id, file));
+        }
+    }
+
     let mut tx = pool.begin().await?;
     for (id, file) in &matches {
         sqlx::query(
@@ -499,8 +522,21 @@ async fn follow_moved_files(
         .execute(&mut *tx)
         .await?;
     }
+    // The size and time stay as recorded, so indexing re-reads the edited file.
+    for (id, file) in &recased {
+        sqlx::query(
+            "UPDATE models SET relative_path = ?, filename = ?, extension = ?, \
+             missing_since = NULL WHERE id = ?",
+        )
+        .bind(&file.relative_path)
+        .bind(&file.filename)
+        .bind(&file.extension)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
-    Ok(matches.len())
+    Ok(matches.len() + recased.len())
 }
 
 /// Record which models have no file right now, and clear the mark on any that
@@ -870,6 +906,26 @@ mod tests {
 
         assert_eq!((r.moved, r.added, r.missing), (1, 0, 0));
         assert_eq!(tagged(&pool).await, [row("later.obj", "a.obj", false)]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn file_renamed_by_case_and_edited_keeps_its_tags() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "bracket.obj", b"v 0 0 0\n");
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        tag(&pool, "bracket.obj").await;
+
+        // Content can't identify it any more, but the path still does.
+        std::fs::rename(root.join("bracket.obj"), root.join("Bracket.obj")).unwrap();
+        write(&root, "Bracket.obj", b"v 0 0 0\nv 1 1 1\n");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.moved, r.updated, r.added, r.missing), (1, 1, 0, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [row("Bracket.obj", "bracket.obj", false)]
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }
