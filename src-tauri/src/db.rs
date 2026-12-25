@@ -119,7 +119,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("catwalk-upgrade-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("catwalk.db");
-        let backup = dir.join("catwalk.db.before-v2");
+        let latest = MIGRATOR.iter().map(|m| m.version).max().unwrap();
+        let backup = dir.join(format!("catwalk.db.before-v{latest}"));
 
         // A database as v0.1.0 left it: only the first migration applied.
         let options = SqliteConnectOptions::new()
@@ -171,7 +172,7 @@ mod tests {
         assert!(!backup.exists());
         let fresh = dir.join("fresh.db");
         close(&Db::open(&fresh).await.unwrap().pool).await;
-        assert!(!dir.join("fresh.db.before-v2").exists());
+        assert!(!dir.join(format!("fresh.db.before-v{latest}")).exists());
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -35,13 +35,19 @@ pub struct ScanResult {
     pub unreadable: usize,
 }
 
+/// Raise this when the 3MF reader starts reporting something it got wrong or
+/// left out before. The next scan then re-reads files it would otherwise skip.
+const DETAILS_VERSION: i64 = 1;
+
 /// Existing row state we need to decide whether a file changed.
+#[derive(sqlx::FromRow)]
 struct ExistingRow {
     id: String,
     size_bytes: i64,
     modified_at: String,
     byte_hash: Option<String>,
     thumbnail_path: Option<String>,
+    details_version: i64,
 }
 
 /// Run a full scan of one library. `on_progress` is invoked as work proceeds so the
@@ -192,23 +198,15 @@ async fn upsert_file(
     file: &DiscoveredFile,
     thumb_dir: &Path,
 ) -> AppResult<Upsert> {
-    let existing = sqlx::query_as::<_, (String, i64, String, Option<String>, Option<String>)>(
-        "SELECT id, size_bytes, modified_at, byte_hash, thumbnail_path FROM models \
+    let existing: Option<ExistingRow> = sqlx::query_as(
+        "SELECT id, size_bytes, modified_at, byte_hash, thumbnail_path, details_version \
+         FROM models \
          WHERE library_id = ? AND relative_path = ?",
     )
     .bind(library_id)
     .bind(&file.relative_path)
     .fetch_optional(pool)
-    .await?
-    .map(
-        |(id, size_bytes, modified_at, byte_hash, thumbnail_path)| ExistingRow {
-            id,
-            size_bytes,
-            modified_at,
-            byte_hash,
-            thumbnail_path,
-        },
-    );
+    .await?;
 
     let modified_rfc = file.modified.to_rfc3339();
     let size = file.size_bytes as i64;
@@ -216,6 +214,7 @@ async fn upsert_file(
     if let Some(row) = &existing {
         // Unchanged if size and mtime match — skip the expensive hash.
         if row.size_bytes == size && row.modified_at == modified_rfc {
+            refresh_old_details(pool, row, file, thumb_dir).await;
             restore_missing_thumbnail(pool, row, file, thumb_dir).await;
             return Ok(Upsert::Unchanged);
         }
@@ -281,13 +280,7 @@ async fn upsert_file(
     // here are non-fatal: the file is still indexed, just without rich metadata.
     // The parsed 3MF data (if any) also feeds tier-1 auto-tagging below.
     let threemf_data = if file.format == ModelFormat::ThreeMf {
-        match store_threemf_metadata(pool, &model_id, file, &byte_hash, thumb_dir).await {
-            Ok(data) => Some(data),
-            Err(e) => {
-                tracing::warn!("3mf metadata failed for {}: {e:?}", file.relative_path);
-                None
-            }
-        }
+        read_threemf_details(pool, &model_id, file, &byte_hash, thumb_dir).await
     } else {
         None
     };
@@ -310,6 +303,49 @@ async fn upsert_file(
     }
 
     Ok(outcome)
+}
+
+/// Fill in a 3MF's details, logging a failure rather than dropping the file.
+async fn read_threemf_details(
+    pool: &SqlitePool,
+    model_id: &str,
+    file: &DiscoveredFile,
+    byte_hash: &str,
+    thumb_dir: &Path,
+) -> Option<threemf::ThreeMfData> {
+    let data = store_threemf_metadata(pool, model_id, file, byte_hash, thumb_dir).await;
+    if let Err(e) = &data {
+        tracing::warn!("3mf metadata failed for {}: {e:?}", file.relative_path);
+    }
+    // A damaged file won't read any better next time, but one that couldn't be
+    // opened might.
+    if !matches!(data, Err(AppError::Io(_))) {
+        let recorded = sqlx::query("UPDATE models SET details_version = ? WHERE id = ?")
+            .bind(DETAILS_VERSION)
+            .bind(model_id)
+            .execute(pool)
+            .await;
+        if let Err(e) = recorded {
+            tracing::warn!("failed to record details for {}: {e}", file.relative_path);
+        }
+    }
+    data.ok()
+}
+
+/// Re-read an unchanged 3MF whose details came from an older reader. Tags are
+/// left alone, or suggestions the user turned down would come back.
+async fn refresh_old_details(
+    pool: &SqlitePool,
+    row: &ExistingRow,
+    file: &DiscoveredFile,
+    thumb_dir: &Path,
+) {
+    if file.format != ModelFormat::ThreeMf || row.details_version >= DETAILS_VERSION {
+        return;
+    }
+    if let Some(byte_hash) = row.byte_hash.as_deref() {
+        read_threemf_details(pool, &row.id, file, byte_hash, thumb_dir).await;
+    }
 }
 
 /// Parse a 3MF, cache its embedded thumbnail (content-addressed by byte hash),
@@ -996,6 +1032,58 @@ mod tests {
             tagged(&pool).await,
             [row("Bracket.obj", "bracket.obj", false)]
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A 3MF holding one triangle, 10 x 20 mm.
+    fn threemf_file() -> Vec<u8> {
+        use std::io::Write;
+        let model = br#"<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="0" y="20" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(model).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn details_read_by_an_older_version_are_corrected() {
+        let (pool, root, thumbs, lib_id) = setup().await;
+        write(&root, "large mini.3mf", &threemf_file());
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        let width = || async {
+            sqlx::query_scalar::<_, Option<f64>>("SELECT bbox_max_x FROM model_metadata")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(width().await, Some(10.0));
+
+        // As an older version left it: no size, and a suggestion turned down.
+        for sql in [
+            "UPDATE model_metadata SET bbox_max_x = NULL",
+            "UPDATE models SET details_version = 0",
+            "DELETE FROM model_tags",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+
+        assert_eq!((r.added, r.updated), (0, 0), "the file itself is unchanged");
+        assert_eq!(width().await, Some(10.0));
+        let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_tags")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tags, 0, "a dismissed suggestion stays dismissed");
+
+        // Once is enough: later scans leave it alone.
+        sqlx::query("UPDATE model_metadata SET bbox_max_x = 99")
+            .execute(&pool)
+            .await
+            .unwrap();
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!(width().await, Some(99.0));
         std::fs::remove_dir_all(&root).ok();
     }
 }
