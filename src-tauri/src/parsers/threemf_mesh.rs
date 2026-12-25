@@ -264,6 +264,9 @@ impl Default for Part {
 struct Total {
     triangles: i64,
     bounds: Option<Bounds>,
+    /// A placed vertex was not finite (the transforms overflowed), so the
+    /// extent is unknown.
+    unbounded: bool,
 }
 
 impl Total {
@@ -292,6 +295,10 @@ impl Total {
     }
 
     fn include(&mut self, p: [f64; 3]) {
+        if !p.iter().all(|v| v.is_finite()) {
+            self.unbounded = true;
+            return;
+        }
         match &mut self.bounds {
             Some(bounds) => bounds.include(p),
             None => self.bounds = Some(Bounds { min: p, max: p }),
@@ -300,7 +307,10 @@ impl Total {
 
     fn finish(self) -> MeshStats {
         MeshStats {
-            bbox: self.bounds.map(|b| (b.min, b.max)),
+            bbox: self
+                .bounds
+                .filter(|_| !self.unbounded)
+                .map(|b| (b.min, b.max)),
             triangle_count: (self.triangles > 0).then_some(self.triangles),
         }
     }
@@ -1063,6 +1073,26 @@ mod tests {
         let a = model(&box_object(1, [10.0, 10.0, 10.0]), "");
         let s = stats(&[(ROOT, &root), ("3D/Objects/a.model", &a)]).unwrap();
         assert_bbox(&s, [25.4, 50.8, 0.0], [35.4, 60.8, 10.0]);
+    }
+
+    /// Transforms that overflow place vertices at infinity: there is no box to
+    /// report then, rather than one with infinite or missing sides.
+    #[test]
+    fn overflowing_transforms_yield_no_bbox() {
+        let huge = "1e200 0 0 0 1e200 0 0 0 1e200 0 0 0";
+        let resources = format!(
+            r#"{}<object id="2"><components><component objectid="1" transform="{huge}"/></components></object>"#,
+            box_object(1, [1.0, 2.0, 3.0])
+        );
+        let root = model(
+            &resources,
+            &format!(
+                r#"<build><item objectid="1"/><item objectid="2" transform="{huge}"/></build>"#
+            ),
+        );
+        let s = stats(&[(ROOT, &root)]).unwrap();
+        assert_eq!(s.triangle_count, Some(24));
+        assert_eq!(s.bbox, None);
     }
 
     #[test]
