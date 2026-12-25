@@ -4,11 +4,13 @@
 //!   1. An embedded preview PNG (slicers render one when saving a project).
 //!   2. Slicer-specific print metadata (print time, filament weight/type, plate
 //!      count, nozzle/layer settings) from the slicer config files.
-//!   3. Mesh stats (bounding box, triangle count) from `3D/3dmodel.model`.
+//!   3. Mesh stats (bounding box, triangle count) of what the model document
+//!      builds, see `threemf_mesh`.
 //!
 //! Everything is best-effort: a plain (non-slicer) 3MF still yields mesh stats,
 //! and a malformed sub-document is skipped rather than failing the whole parse.
 
+use super::threemf_mesh;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
@@ -23,7 +25,6 @@ use std::path::Path;
 /// rest of the file is still indexed.
 const MAX_THUMBNAIL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_MODEL_DOC_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What we managed to extract from a 3MF file.
 #[derive(Debug, Default, Clone)]
@@ -37,7 +38,7 @@ pub struct ThreeMfData {
     pub filament_types: Vec<String>,
     pub nozzle_diameter: Option<f64>,
     pub layer_height: Option<f64>,
-    /// `(min_xyz, max_xyz)` in model units (millimeters).
+    /// `(min_xyz, max_xyz)` in millimeters, in build coordinates.
     pub bbox: Option<([f64; 3], [f64; 3])>,
     pub triangle_count: Option<i64>,
     /// Raw bytes of the best embedded preview PNG, if any.
@@ -104,9 +105,9 @@ pub fn parse(path: &Path) -> std::io::Result<ThreeMfData> {
 
     // 3. Mesh stats from the model document.
     if let Some(model_name) = find_model_document(&names) {
-        if let Some(xml) = read_entry_str(&mut zip, &names, &model_name, MAX_MODEL_DOC_BYTES) {
-            parse_model_mesh(&xml, &mut data);
-        }
+        let stats = threemf_mesh::mesh_stats(&mut zip, &names, &model_name);
+        data.bbox = stats.bbox;
+        data.triangle_count = stats.triangle_count;
     }
 
     Ok(data)
@@ -434,63 +435,6 @@ fn dedup_preserve(items: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Stream the model document, accumulating the bounding box over all `<vertex>`
-/// elements and counting `<triangle>` elements.
-fn parse_model_mesh(xml: &str, data: &mut ThreeMfData) {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
-    let mut saw_vertex = false;
-    let mut triangles = 0i64;
-
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.name().as_ref() {
-                "vertex" => {
-                    let mut xyz = [0f64; 3];
-                    for attr in e.attributes().flatten() {
-                        let val = attr
-                            .normalized_value(XmlVersion::Implicit1_0)
-                            .unwrap_or_default();
-                        let parsed = val.parse::<f64>().ok();
-                        match attr.key.as_ref() {
-                            "x" => xyz[0] = parsed.unwrap_or(0.0),
-                            "y" => xyz[1] = parsed.unwrap_or(0.0),
-                            "z" => xyz[2] = parsed.unwrap_or(0.0),
-                            _ => {}
-                        }
-                    }
-                    for i in 0..3 {
-                        if xyz[i] < min[i] {
-                            min[i] = xyz[i];
-                        }
-                        if xyz[i] > max[i] {
-                            max[i] = xyz[i];
-                        }
-                    }
-                    saw_vertex = true;
-                }
-                "triangle" => triangles += 1,
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    if saw_vertex {
-        data.bbox = Some((min, max));
-    }
-    if triangles > 0 {
-        data.triangle_count = Some(triangles);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +621,44 @@ mod tests {
         p.push(format!("catwalk-3mf-bad-{}.3mf", std::process::id()));
         std::fs::write(&p, b"not a zip").unwrap();
         assert!(parse(&p).is_err());
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// Bambu Studio and OrcaSlicer keep the meshes outside the root document
+    /// and place them through components and build items.
+    #[test]
+    fn mesh_stats_follow_the_build_into_other_parts() {
+        let root = r#"<?xml version="1.0"?>
+<model unit="millimeter" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+ <resources>
+  <object id="2" type="model">
+   <components>
+    <component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 100 0 0"/>
+   </components>
+  </object>
+ </resources>
+ <build>
+  <item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 50 0"/>
+  <item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 90 0"/>
+ </build>
+</model>"#;
+        let p = write_3mf(
+            "production.3mf",
+            &[
+                ("3D/3dmodel.model", root.as_bytes()),
+                ("3D/Objects/object_1.model", MODEL_XML.as_bytes()),
+                ("Metadata/slice_info.config", SLICE_INFO.as_bytes()),
+            ],
+        );
+
+        let d = parse(&p).unwrap();
+        assert_eq!(d.format, "3mf-bambu");
+        assert_eq!(d.plate_count, Some(1));
+        assert_eq!(d.triangle_count, Some(2));
+        let (min, max) = d.bbox.unwrap();
+        assert_eq!(min, [97.0, 50.0, 0.0]);
+        assert_eq!(max, [110.0, 110.0, 8.0]);
+
         std::fs::remove_file(&p).ok();
     }
 }
