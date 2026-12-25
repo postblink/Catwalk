@@ -29,7 +29,7 @@ pub struct ThreeMfData {
     pub filament_types: Vec<String>,
     pub nozzle_diameter: Option<f64>,
     pub layer_height: Option<f64>,
-    /// `(min_xyz, max_xyz)` in model units (millimeters), in build coordinates.
+    /// `(min_xyz, max_xyz)` in millimeters, in build coordinates.
     pub bbox: Option<([f64; 3], [f64; 3])>,
     pub triangle_count: Option<i64>,
     /// Raw bytes of the best embedded preview PNG, if any.

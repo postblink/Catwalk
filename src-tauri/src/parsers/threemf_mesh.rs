@@ -14,6 +14,11 @@
 //! coordinates. A document without build items falls back to every mesh of the
 //! root document, untransformed.
 //!
+//! The box is in millimeters. Every model part states the unit of its own
+//! vertices and transforms in the `unit` attribute of its `<model>`, and each
+//! is converted on the way: a package in inches, or one that mixes units
+//! between parts, comes out the same as its millimeter equivalent.
+//!
 //! Model parts are parsed as a stream straight from the archive and are never
 //! held in memory as text. Each object keeps its triangle count and local
 //! bounding box; its vertices are kept as well while the package stays within
@@ -94,7 +99,7 @@ enum Reason {
 /// determined.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct MeshStats {
-    /// `(min_xyz, max_xyz)` in build coordinates.
+    /// `(min_xyz, max_xyz)` in build coordinates, in millimeters.
     pub(super) bbox: Option<([f64; 3], [f64; 3])>,
     pub(super) triangle_count: Option<i64>,
 }
@@ -141,10 +146,11 @@ fn resolve<R: Read + Seek>(
         }
         // No build to follow: every mesh of the root document, as stored.
         _ => {
+            let transform = from_unit(IDENTITY, doc.mm_per_unit);
             for object in doc.objects.values() {
                 resolver
                     .total
-                    .add(&object.mesh, &IDENTITY, &mut resolver.left);
+                    .add(&object.mesh, &transform, &mut resolver.left);
             }
         }
     }
@@ -233,11 +239,24 @@ impl Bounds {
 }
 
 /// One parsed model part.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Part {
+    /// Length in millimeters of the unit the part's vertices and transforms
+    /// are written in.
+    mm_per_unit: f64,
     objects: HashMap<String, Object>,
     /// Build items; `None` if the part has no `<build>`.
     build: Option<Vec<Placement>>,
+}
+
+impl Default for Part {
+    fn default() -> Self {
+        Part {
+            mm_per_unit: 1.0,
+            objects: HashMap::new(),
+            build: None,
+        }
+    }
 }
 
 /// Running totals over the placed instances.
@@ -302,7 +321,8 @@ struct Resolver<'a, R> {
 impl<R: Read + Seek> Resolver<'_, R> {
     /// Place the object `placement` refers to, and everything below it.
     /// `part` is the part the reference was read from, `parent` the transform
-    /// of the referring object into build coordinates.
+    /// of the referring object into build coordinates. Transforms are kept in
+    /// millimeters on both sides.
     fn place(
         &mut self,
         part: usize,
@@ -310,7 +330,11 @@ impl<R: Read + Seek> Resolver<'_, R> {
         parent: &Affine,
         stack: &mut Vec<(usize, String)>,
     ) -> Result<(), Reason> {
-        let local = placement.transform.ok_or(Reason::BadTransform)?;
+        let mut local = placement.transform.ok_or(Reason::BadTransform)?;
+        // The offset is written in the unit of the part holding the reference.
+        for v in &mut local[9..] {
+            *v *= self.parts[part].mm_per_unit;
+        }
         let transform = compose(&local, parent);
         let part = match &placement.path {
             Some(path) => self.part(path)?,
@@ -331,7 +355,11 @@ impl<R: Read + Seek> Resolver<'_, R> {
 
         let doc = Rc::clone(&self.parts[part]);
         let object = doc.objects.get(id).ok_or(Reason::MissingObject)?;
-        self.total.add(&object.mesh, &transform, &mut self.left);
+        self.total.add(
+            &object.mesh,
+            &from_unit(transform, doc.mm_per_unit),
+            &mut self.left,
+        );
 
         stack.push((part, id.clone()));
         for component in &object.components {
@@ -432,6 +460,11 @@ fn parse_part(source: impl BufRead, left: &mut Limits) -> Result<Part, Reason> {
                 }
             }
             "mesh" => in_mesh = !empty && object.is_some(),
+            "model" => {
+                if let Some(unit) = attribute(&e, "unit") {
+                    part.mm_per_unit = mm_per_unit(&unit);
+                }
+            }
             "object" => {
                 left.nodes = left.nodes.checked_sub(1).ok_or(Reason::TooComplex)?;
                 let id = attribute(&e, "id").unwrap_or_default();
@@ -521,6 +554,28 @@ fn parse_transform(text: &str) -> Option<Affine> {
             .filter(|v| v.is_finite())?;
     }
     values.next().is_none().then_some(m)
+}
+
+/// Millimeters per `unit`, a 3MF `ST_Unit`. Anything else is read as the
+/// default, millimeter.
+fn mm_per_unit(unit: &str) -> f64 {
+    match unit {
+        "micron" => 0.001,
+        "centimeter" => 10.0,
+        "inch" => 25.4,
+        "foot" => 304.8,
+        "meter" => 1000.0,
+        _ => 1.0,
+    }
+}
+
+/// `m`, taking points in a unit of `mm_per_unit` millimeters instead of in
+/// millimeters.
+fn from_unit(mut m: Affine, mm_per_unit: f64) -> Affine {
+    for v in &mut m[..9] {
+        *v *= mm_per_unit;
+    }
+    m
 }
 
 fn apply(m: &Affine, p: [f64; 3]) -> [f64; 3] {
@@ -932,6 +987,82 @@ mod tests {
         let root = model(&resources, r#"<build><item objectid="1"/></build>"#);
         let s = stats(&[(ROOT, &root)]).unwrap();
         assert_bbox(&s, [0.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
+    }
+
+    fn in_unit(model: String, unit: &str) -> String {
+        model.replace(r#"unit="millimeter""#, &format!(r#"unit="{unit}""#))
+    }
+
+    #[test]
+    fn bbox_is_in_millimeters_whatever_the_unit() {
+        let build = r#"<build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 1 0 0"/></build>"#;
+        for (unit, mm) in [
+            ("micron", 0.001),
+            ("millimeter", 1.0),
+            ("centimeter", 10.0),
+            ("inch", 25.4),
+            ("foot", 304.8),
+            ("meter", 1000.0),
+        ] {
+            // A 1 x 2 x 3 box, one unit along X.
+            let root = in_unit(model(&box_object(1, [1.0, 2.0, 3.0]), build), unit);
+            let s = stats(&[(ROOT, &root)]).unwrap();
+            assert_eq!(s.triangle_count, Some(12));
+            assert_bbox(&s, [mm, 0.0, 0.0], [2.0 * mm, 2.0 * mm, 3.0 * mm]);
+
+            // The same without a build to follow.
+            let root = in_unit(model(&box_object(1, [1.0, 2.0, 3.0]), ""), unit);
+            let s = stats(&[(ROOT, &root)]).unwrap();
+            assert_bbox(&s, [0.0, 0.0, 0.0], [mm, 2.0 * mm, 3.0 * mm]);
+        }
+
+        // No unit at all is millimeters.
+        let root =
+            model(&box_object(1, [1.0, 2.0, 3.0]), build).replace(r#" unit="millimeter""#, "");
+        assert_bbox(
+            &stats(&[(ROOT, &root)]).unwrap(),
+            [1.0, 0.0, 0.0],
+            [2.0, 2.0, 3.0],
+        );
+    }
+
+    /// Each part is read in its own unit: here the root is in millimeters and
+    /// the part holding the mesh in inches.
+    #[test]
+    fn parts_in_different_units_are_converted_separately() {
+        let root = model(
+            "",
+            r#"<build><item p:path="/3D/Objects/a.model" objectid="2" transform="1 0 0 0 1 0 0 0 1 5 0 0"/></build>"#,
+        );
+        let a = in_unit(
+            model(
+                &format!(
+                    r#"{}<object id="2"><components>
+   <component objectid="1" transform="2 0 0 0 1 0 0 0 1 1 0 0"/>
+  </components></object>"#,
+                    box_object(1, [1.0, 1.0, 1.0])
+                ),
+                "",
+            ),
+            "inch",
+        );
+        let s = stats(&[(ROOT, &root), ("3D/Objects/a.model", &a)]).unwrap();
+        // An inch cube, doubled along X and moved an inch, then moved 5 mm.
+        assert_bbox(&s, [30.4, 0.0, 0.0], [81.2, 25.4, 25.4]);
+
+        // The other way around: an inch root placing a millimeter mesh.
+        let root = in_unit(
+            model(
+                r#"<object id="2"><components>
+   <component p:path="/3D/Objects/a.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 1 0 0"/>
+  </components></object>"#,
+                r#"<build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 2 0"/></build>"#,
+            ),
+            "inch",
+        );
+        let a = model(&box_object(1, [10.0, 10.0, 10.0]), "");
+        let s = stats(&[(ROOT, &root), ("3D/Objects/a.model", &a)]).unwrap();
+        assert_bbox(&s, [25.4, 50.8, 0.0], [35.4, 60.8, 10.0]);
     }
 
     #[test]
