@@ -4,6 +4,7 @@ import { zipSync, strToU8 } from "three/examples/jsm/libs/fflate.module.js";
 import {
   unzipBounded,
   ZipLimitError,
+  ZipFormatError,
   DEFAULT_UNZIP_LIMITS,
   type UnzipLimits,
 } from "./boundedUnzip";
@@ -63,6 +64,159 @@ function declareSize(archive: Uint8Array, name: string, size: number): Uint8Arra
 }
 
 const all = () => true;
+
+// --- hostile directories and ZIP64 archives ----------------------------------
+
+const LOCAL_FILE = 0x04034b50;
+const END_RECORD = 0x06054b50;
+const ZIP64_END_RECORD = 0x06064b50;
+const ZIP64_LOCATOR = 0x07064b50;
+
+/** A zeroed buffer with little-endian values written at the given offsets. */
+function layout(length: number, fields: [at: number, width: 2 | 4, value: number][]): Uint8Array {
+  const out = new Uint8Array(length);
+  const dv = new DataView(out.buffer);
+  for (const [at, width, value] of fields) {
+    if (width === 2) dv.setUint16(at, value, true);
+    else dv.setUint32(at, value, true);
+  }
+  return out;
+}
+
+/**
+ * 46 bytes. A ZIP64 locator and end record, overlapped with the plain end
+ * record, that claim 4,294,967,295 directory entries. Unguarded, fflate 0.8.2
+ * and 0.8.3 loop that many times, which takes minutes (CVE-2026-142183).
+ */
+const COUNT_BOMB = layout(46, [
+  [0, 4, LOCAL_FILE], // the scanner only indexes a .3mf that starts like a ZIP
+  [4, 4, ZIP64_LOCATOR], // sits 20 bytes before the end record
+  [8, 4, ZIP64_END_RECORD],
+  [12, 4, 8], // locator: "the ZIP64 end record is at offset 8"
+  [24, 4, END_RECORD],
+  [32, 2, 0xffff], // entry count: "see ZIP64"
+  [40, 4, 0xffffffff], // directory offset: "see ZIP64"; read from offset 8 it is the ZIP64 entry count
+]);
+
+/**
+ * 46 bytes. One directory "entry" whose compressed size says "see my ZIP64
+ * extra field" and which has none. Unguarded, fflate 0.8.2 searches for that
+ * field and never returns (CVE-2026-45820).
+ */
+const ENDLESS_SEARCH = layout(46, [
+  [0, 4, LOCAL_FILE],
+  [4, 4, ZIP64_END_RECORD],
+  [12, 4, 4], // "the ZIP64 end record is at offset 4"
+  [20, 4, 0xffffffff], // compressed size of the entry fflate 0.8.2 reads at offset 0
+  [24, 4, END_RECORD],
+  [32, 2, 0xffff], // entry count: "see ZIP64"
+  [36, 4, 1], // ZIP64 entry count: one
+]);
+
+/**
+ * Re-express an ordinary archive with ZIP64 records, the two ways real writers
+ * do it:
+ *  - "lib3mf": every directory entry carries 0xffffffff sizes and offset plus a
+ *    ZIP64 extra field holding the real values, and the plain end record's
+ *    directory offset is 0xffffffff. lib3mf writes every 3MF like this, however
+ *    small.
+ *  - "miniz": the entries stay as they are; a ZIP64 end record and locator are
+ *    added and the plain end record keeps its real values.
+ * `claimedEntries` overrides the entry count the ZIP64 end record declares.
+ */
+function toZip64(
+  archive: Uint8Array,
+  style: "lib3mf" | "miniz",
+  claimedEntries?: number,
+): Uint8Array {
+  const src = new DataView(archive.buffer, archive.byteOffset, archive.byteLength);
+  const end = archive.length - 22;
+  const count = src.getUint16(end + 10, true);
+  const dirStart = src.getUint32(end + 16, true);
+
+  const entries: Uint8Array[] = [];
+  let at = dirStart;
+  for (let i = 0; i < count; i++) {
+    const fixed = 46 + src.getUint16(at + 28, true) + src.getUint16(at + 30, true);
+    const length = fixed + src.getUint16(at + 32, true);
+    let entry = archive.slice(at, at + length);
+    if (style === "lib3mf") {
+      const grown = new Uint8Array(length + 28);
+      grown.set(entry.subarray(0, fixed), 0);
+      grown.set(entry.subarray(fixed), fixed + 28);
+      const dv = new DataView(grown.buffer);
+      dv.setUint16(fixed, 0x0001, true); // ZIP64 extra field: id, length, three 64-bit values
+      dv.setUint16(fixed + 2, 24, true);
+      dv.setUint32(fixed + 4, src.getUint32(at + 24, true), true); // uncompressed size
+      dv.setUint32(fixed + 12, src.getUint32(at + 20, true), true); // compressed size
+      dv.setUint32(fixed + 20, src.getUint32(at + 42, true), true); // local header offset
+      dv.setUint32(20, 0xffffffff, true);
+      dv.setUint32(24, 0xffffffff, true);
+      dv.setUint16(30, src.getUint16(at + 30, true) + 28, true);
+      dv.setUint32(42, 0xffffffff, true);
+      entry = grown;
+    }
+    entries.push(entry);
+    at += length;
+  }
+
+  const dirSize = entries.reduce((sum, entry) => sum + entry.length, 0);
+  const out = new Uint8Array(dirStart + dirSize + 56 + 20 + 22);
+  out.set(archive.subarray(0, dirStart), 0);
+  let record = dirStart;
+  for (const entry of entries) {
+    out.set(entry, record);
+    record += entry.length;
+  }
+  const dv = new DataView(out.buffer);
+  const entries64 = claimedEntries ?? count;
+  dv.setUint32(record, ZIP64_END_RECORD, true);
+  dv.setUint32(record + 4, 44, true); // size of the rest of this record
+  dv.setUint16(record + 12, 45, true);
+  dv.setUint16(record + 14, 45, true);
+  dv.setUint32(record + 24, entries64, true);
+  dv.setUint32(record + 32, entries64, true);
+  dv.setUint32(record + 40, dirSize, true);
+  dv.setUint32(record + 48, dirStart, true);
+  dv.setUint32(record + 56, ZIP64_LOCATOR, true);
+  dv.setUint32(record + 64, record, true); // where the ZIP64 end record is
+  dv.setUint32(record + 72, 1, true); // one disk
+  const plainEnd = record + 76;
+  const count16 = claimedEntries === undefined ? count : 0xffff;
+  dv.setUint32(plainEnd, END_RECORD, true);
+  dv.setUint16(plainEnd + 8, count16, true);
+  dv.setUint16(plainEnd + 10, count16, true);
+  dv.setUint32(plainEnd + 12, dirSize, true);
+  dv.setUint32(plainEnd + 16, style === "lib3mf" ? 0xffffffff : dirStart, true);
+  return out;
+}
+
+/** Overwrite one little-endian 32-bit value in a copy of `archive`. */
+function patch32(archive: Uint8Array, at: number, value: number): Uint8Array {
+  const out = archive.slice();
+  new DataView(out.buffer).setUint32(at, value, true);
+  return out;
+}
+
+/** Offset of the first central directory entry of an archive toZip64 produced. */
+function firstEntryOf(zip64: Uint8Array): number {
+  const dv = new DataView(zip64.buffer);
+  return dv.getUint32(zip64.length - 22 - 20 - 56 + 48, true);
+}
+
+/**
+ * Generous on purpose. Refusing a hostile directory takes microseconds; without
+ * the check the same inputs take minutes or never return, so if this file ever
+ * hangs, unzipBounded has stopped checking the directory.
+ */
+const AT_ONCE_MS = 1000;
+
+/** Run `fn`, which must throw a ZipFormatError, and return how long that took. */
+function refusedIn(fn: () => unknown): number {
+  const started = performance.now();
+  expect(fn).toThrow(ZipFormatError);
+  return performance.now() - started;
+}
 
 describe("unzipBounded", () => {
   it("returns the wanted entries of an ordinary archive", () => {
@@ -166,5 +320,141 @@ describe("3MF preview parsers", () => {
     });
     const bigTexture = declareSize(texture, "3D/Textures/skin.png", DEFAULT_UNZIP_LIMITS.imageBytes + 1);
     expect(() => new ThreeMFLoader().parse(toArrayBuffer(bigTexture))).toThrow(/too large to preview/);
+  });
+
+  it("both parsers refuse a hostile directory instead of hanging", () => {
+    for (const hostile of [COUNT_BOMB, ENDLESS_SEARCH]) {
+      expect(refusedIn(() => parse3mf(toArrayBuffer(hostile)))).toBeLessThan(AT_ONCE_MS);
+      expect(refusedIn(() => new ThreeMFLoader().parse(toArrayBuffer(hostile)))).toBeLessThan(
+        AT_ONCE_MS,
+      );
+    }
+  });
+
+  it("parse3mf still reads a ZIP64 3MF", () => {
+    for (const style of ["lib3mf", "miniz"] as const) {
+      const result = parse3mf(toArrayBuffer(toZip64(good, style)));
+      expect(result.supported).toBe(true);
+      expect(result.meshes).toHaveLength(1);
+    }
+  });
+});
+
+describe("unzipBounded directory check", () => {
+  const good = zip({ "_rels/.rels": strToU8(RELS), "3D/3dmodel.model": strToU8(MODEL) });
+  const single = zip({ "3D/3dmodel.model": strToU8(MODEL) });
+
+  it("refuses a 46-byte archive that claims four billion entries, at once", () => {
+    expect(COUNT_BOMB.byteLength).toBe(46);
+    expect(refusedIn(() => unzipBounded(COUNT_BOMB, all))).toBeLessThan(AT_ONCE_MS);
+    expect(() => unzipBounded(COUNT_BOMB, all)).toThrow(/ZIP64 locator does not point/);
+  });
+
+  it("refuses a 46-byte archive that would make fflate search for ever, at once", () => {
+    expect(ENDLESS_SEARCH.byteLength).toBe(46);
+    expect(refusedIn(() => unzipBounded(ENDLESS_SEARCH, all))).toBeLessThan(AT_ONCE_MS);
+    expect(() => unzipBounded(ENDLESS_SEARCH, all)).toThrow(/no ZIP64 locator/);
+  });
+
+  it("reports a refused directory as a ZipLimitError, so callers treat it alike", () => {
+    expect(() => unzipBounded(COUNT_BOMB, all)).toThrow(ZipLimitError);
+    expect(() => unzipBounded(COUNT_BOMB, all)).toThrow(/^3MF archive is damaged: /);
+  });
+
+  it("refuses a well-formed ZIP64 archive whose end record overstates the entry count", () => {
+    for (const style of ["lib3mf", "miniz"] as const) {
+      const lying = toZip64(good, style, 0xffffffff);
+      expect(refusedIn(() => unzipBounded(lying, all))).toBeLessThan(AT_ONCE_MS);
+      expect(() => unzipBounded(lying, all)).toThrow(/claims 4294967295 entries but holds 2/);
+    }
+  });
+
+  it("refuses a size marked 'see ZIP64' that has no ZIP64 field to look in", () => {
+    // The layout the endless search was first reproduced with: honest count,
+    // ZIP64 end records, and one entry whose compressed size is the marker.
+    const zip64 = toZip64(single, "miniz");
+    const marked = patch32(
+      patch32(zip64, zip64.length - 22 + 16, 0xffffffff), // plain end record: offset "see ZIP64"
+      firstEntryOf(zip64) + 20, // the entry's compressed size
+      0xffffffff,
+    );
+    expect(refusedIn(() => unzipBounded(marked, all))).toBeLessThan(AT_ONCE_MS);
+    expect(() => unzipBounded(marked, all)).toThrow(/entry 1 has no ZIP64 size field/);
+  });
+
+  it("refuses a plain end record that claims more entries than the directory holds", () => {
+    const end = single.length - 22;
+    const claim = (entries: number) => {
+      const out = single.slice();
+      const dv = new DataView(out.buffer);
+      dv.setUint16(end + 8, entries, true);
+      dv.setUint16(end + 10, entries, true);
+      return out;
+    };
+    expect(() => unzipBounded(claim(1000), all)).toThrow(/claims 1000 entries but holds 1/);
+    // 65535 is the "see ZIP64" marker, and there are no ZIP64 records here.
+    expect(() => unzipBounded(claim(0xffff), all)).toThrow(/no ZIP64 locator/);
+  });
+
+  it("refuses end records that disagree with each other", () => {
+    const zip64 = toZip64(good, "miniz");
+    const record = zip64.length - 22 - 20 - 56;
+    expect(() => unzipBounded(patch32(zip64, record + 32, 1), all)).toThrow(/end records disagree/);
+    expect(() => unzipBounded(patch32(zip64, record + 48, 0), all)).toThrow(/end records disagree/);
+    // A locator that points past the end of the file.
+    expect(() => unzipBounded(patch32(zip64, zip64.length - 22 - 12, 0x7fffffff), all)).toThrow(
+      /ZIP64 locator does not point/,
+    );
+  });
+
+  it("refuses data that is not a ZIP archive at all", () => {
+    for (const junk of [new Uint8Array(0), new Uint8Array(21), strToU8("not a zip"), new Uint8Array(70000)]) {
+      expect(() => unzipBounded(junk, all)).toThrow(/no end-of-directory record/);
+    }
+  });
+
+  it("refuses a directory entry that runs past the end of the directory", () => {
+    // The only entry now claims a 65535-byte name.
+    const end = single.length - 22;
+    const dirStart = new DataView(single.buffer).getUint32(end + 16, true);
+    const out = single.slice();
+    new DataView(out.buffer).setUint16(dirStart + 28, 0xffff, true);
+    expect(() => unzipBounded(out, all)).toThrow(/entry 1 runs past the end of the directory/);
+  });
+
+  it("still opens ZIP64 archives, as lib3mf and miniz write them", () => {
+    const plain = unzipBounded(good, all);
+    for (const style of ["lib3mf", "miniz"] as const) {
+      const files = unzipBounded(toZip64(good, style), all);
+      expect(Object.keys(files).sort()).toEqual(["3D/3dmodel.model", "_rels/.rels"]);
+      expect(files["3D/3dmodel.model"]).toEqual(plain["3D/3dmodel.model"]);
+      expect(files["_rels/.rels"]).toEqual(plain["_rels/.rels"]);
+    }
+  });
+
+  it("still opens archives with comments and extra fields, and an empty one", () => {
+    // A comment and an extra field on the entry itself.
+    const decorated = zipSync(
+      { "3D/3dmodel.model": strToU8(MODEL) },
+      { comment: "plate 1", extra: { 0xcafe: strToU8("made by a test") } },
+    ) as Uint8Array;
+    expect(new TextDecoder().decode(unzipBounded(decorated, all)["3D/3dmodel.model"])).toBe(MODEL);
+
+    // An archive comment after the end record, which is searched for backwards.
+    const note = strToU8("sliced on a Tuesday");
+    const commented = new Uint8Array(single.length + note.length);
+    commented.set(single);
+    commented.set(note, single.length);
+    new DataView(commented.buffer).setUint16(single.length - 22 + 20, note.length, true);
+    expect(new TextDecoder().decode(unzipBounded(commented, all)["3D/3dmodel.model"])).toBe(MODEL);
+
+    expect(unzipBounded(zip({}), all)).toEqual({});
+  });
+
+  it("still applies the size caps to a ZIP64 archive", () => {
+    const big = zip({ "3D/3dmodel.model": new Uint8Array(TINY.modelBytes + 1) });
+    for (const style of ["lib3mf", "miniz"] as const) {
+      expect(() => unzipBounded(toZip64(big, style), all, TINY)).toThrow(/too large to preview/);
+    }
   });
 });
