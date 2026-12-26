@@ -56,8 +56,8 @@
           This install can't update itself, so grab the new version from the release page.
         {/if}
       </p>
-      {#if updater.notes}
-        <p class="mt-2 max-h-28 overflow-y-auto whitespace-pre-line break-words text-xs text-muted">{updater.notes}</p>
+      {#if updater.canInstall}
+        <button class="mt-1 text-sm text-fg underline underline-offset-2" onclick={openReleases}>See what's new</button>
       {/if}
       <div class="mt-3 flex items-center gap-2">
         {#if updater.canInstall}
