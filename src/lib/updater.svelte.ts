@@ -24,7 +24,6 @@ export const updater = $state({
   phase: "idle" as Phase,
   currentVersion: "",
   version: "",
-  notes: "",
   /** 0..1 while downloading, or null when the size isn't known. */
   progress: null as number | null,
   error: "",
@@ -74,7 +73,6 @@ export async function checkForUpdate({ manual = false } = {}) {
     if (found) {
       pending = found;
       updater.version = found.version;
-      updater.notes = found.body ?? "";
       updater.phase = "available";
     } else if (manual) {
       updater.phase = "current";
