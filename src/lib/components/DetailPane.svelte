@@ -2,8 +2,9 @@
   import { invoke } from "@tauri-apps/api/core";
   import { X, Plus } from "lucide-svelte";
   import type { ModelRow, ModelMetadata, ModelTag } from "$lib/types";
-  import { formatBytes, extColor, formatDuration, formatDimensions } from "$lib/format";
+  import { formatBytes, extColor, formatDuration, formatDimensions, databaseTime } from "$lib/format";
   import ModelViewer from "./ModelViewer.svelte";
+  import OpenWith from "./OpenWith.svelte";
   import TagChip from "./TagChip.svelte";
 
   let {
@@ -146,6 +147,7 @@
   </div>
 
   <div class="flex-1 overflow-y-auto p-4">
+    <OpenWith modelId={model.id} />
     <dl class="space-y-2.5 text-sm">
       <div class="flex justify-between">
         <dt class="text-muted">Format</dt>
@@ -208,7 +210,7 @@
       </div>
       <div class="flex justify-between gap-4">
         <dt class="shrink-0 text-muted">Indexed</dt>
-        <dd class="truncate">{new Date(model.indexed_at).toLocaleString()}</dd>
+        <dd class="truncate">{databaseTime(model.indexed_at).toLocaleString()}</dd>
       </div>
       {#if model.byte_hash}
         <div>
@@ -247,6 +249,8 @@
           type="submit"
           class="flex shrink-0 items-center gap-1 rounded-md bg-surface-overlay px-2 py-1 text-sm text-fg hover:bg-border-strong disabled:opacity-50"
           disabled={addingTag || !newTagName.trim()}
+          aria-label="Add tag"
+          title="Add tag"
         >
           <Plus size={14} />
         </button>

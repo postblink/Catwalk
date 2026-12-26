@@ -5,6 +5,7 @@ mod db;
 mod error;
 mod libraries;
 mod models;
+mod open_with;
 mod parsers;
 mod scanner;
 mod slicers;
@@ -91,7 +92,13 @@ pub fn run() {
             models::save_cached_decode,
             models::has_cached_decode,
             models::get_model_metadata,
+            open_with::list_slicers,
+            open_with::choose_slicer,
+            open_with::open_in_slicer,
+            open_with::show_in_folder,
             tags::list_tags,
+            tags::list_suggested_tags,
+            tags::answer_suggestion,
             tags::list_model_tags,
             tags::add_model_tag,
             tags::create_and_add_tag,

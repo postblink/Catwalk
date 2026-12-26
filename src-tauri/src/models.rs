@@ -61,24 +61,30 @@ pub async fn get_model_metadata(
 
 /// List models in a library, optionally filtered by a tag (or by having none)
 /// and/or a free-text query (case-insensitive substring of the filename or
-/// relative path), ordered by filename.
+/// relative path), ordered by filename. With `suggested`, the tag filter finds
+/// the models it was only suggested for.
 #[tauri::command]
 pub async fn list_models(
     state: State<'_, AppState>,
     library_id: String,
     tag_id: Option<String>,
+    suggested: Option<bool>,
     untagged: Option<bool>,
     query: Option<String>,
 ) -> AppResult<Vec<ModelRow>> {
     let db = state.db.lock().await;
+    let tag = tag_id
+        .as_deref()
+        .map(|id| (id, !suggested.unwrap_or(false)));
     let untagged = untagged.unwrap_or(false);
-    list_models_in(&db.pool, &library_id, tag_id.as_deref(), untagged, query).await
+    list_models_in(&db.pool, &library_id, tag, untagged, query).await
 }
 
 async fn list_models_in(
     pool: &sqlx::SqlitePool,
     library_id: &str,
-    tag_id: Option<&str>,
+    // The tag's id, and whether it has to be accepted or only suggested.
+    tag: Option<(&str, bool)>,
     untagged: bool,
     query: Option<String>,
 ) -> AppResult<Vec<ModelRow>> {
@@ -106,24 +112,26 @@ async fn list_models_in(
          WHERE m.library_id = ?1 \
          AND (?2 IS NULL OR EXISTS ( \
              SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id AND mt.tag_id = ?2 \
+             AND mt.confirmed = ?5 \
          )) \
          AND (?3 IS NULL OR m.filename LIKE ?3 ESCAPE '\\' \
               OR m.relative_path LIKE ?3 ESCAPE '\\') \
          AND (NOT ?4 OR NOT EXISTS ( \
-             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id \
+             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id AND mt.confirmed = 1 \
          )) \
          ORDER BY m.filename COLLATE NOCASE ASC",
     )
     .bind(library_id)
-    .bind(tag_id)
+    .bind(tag.map(|(id, _)| id))
     .bind(&like)
     .bind(untagged)
+    .bind(tag.is_none_or(|(_, accepted)| accepted))
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-/// How many of a library's models have no tags, not even a suggested one.
+/// How many of a library's models have no tags. Suggestions don't count.
 #[tauri::command]
 pub async fn count_untagged_models(
     state: State<'_, AppState>,
@@ -136,7 +144,8 @@ pub async fn count_untagged_models(
 async fn count_untagged_in(pool: &sqlx::SqlitePool, library_id: &str) -> AppResult<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM models m WHERE m.library_id = ? \
-         AND NOT EXISTS (SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id)",
+         AND NOT EXISTS ( \
+             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id AND mt.confirmed = 1)",
     )
     .bind(library_id)
     .fetch_one(pool)
@@ -146,43 +155,49 @@ async fn count_untagged_in(pool: &sqlx::SqlitePool, library_id: &str) -> AppResu
 /// Maximum file size we'll stream to the frontend viewer (256 MiB).
 const MAX_VIEWER_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Read a model file's raw bytes for the frontend 3D loader.
+/// Where a model's file is right now. `NotFound` if it isn't there.
 ///
-/// Resolves `model_id` → `(library root, relative_path)`, joins them, and
-/// canonicalizes the result to ensure it stays within the library root before
-/// reading. This blocks path-traversal via a poisoned `relative_path`.
+/// Resolves `model_id` → `(library root, relative_path)` and checks that the
+/// real location stays within the library root, which blocks path-traversal via
+/// a poisoned `relative_path`. The path returned is the everyday one: on Windows
+/// the canonical form starts with `\\\\?\\`, which many apps can't open.
+pub(crate) async fn model_file(
+    pool: &sqlx::SqlitePool,
+    model_id: &str,
+) -> AppResult<std::path::PathBuf> {
+    let (root, relative_path): (String, String) = sqlx::query_as(
+        "SELECT l.root_path, m.relative_path FROM models m \
+         JOIN libraries l ON l.id = m.library_id WHERE m.id = ?",
+    )
+    .bind(model_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(crate::error::AppError::NotFound)?;
+
+    let root = std::path::Path::new(&root);
+    // Rebuilt piece by piece so Windows gets its own separators throughout.
+    let file: std::path::PathBuf = root.join(&relative_path).components().collect();
+    let not_found = |_| crate::error::AppError::NotFound;
+    let real_root = root.canonicalize().map_err(not_found)?;
+    let real_file = file.canonicalize().map_err(not_found)?;
+    if !real_file.starts_with(&real_root) {
+        return Err(crate::error::AppError::InvalidInput(
+            "Resolved path escapes the library root".into(),
+        ));
+    }
+    Ok(file)
+}
+
+/// Read a model file's raw bytes for the frontend 3D loader.
 #[tauri::command]
 pub async fn read_model_file(
     state: State<'_, AppState>,
     model_id: String,
 ) -> AppResult<tauri::ipc::Response> {
-    let (root, relative_path): (String, String) = {
-        let db = state.db.lock().await;
-        sqlx::query_as(
-            "SELECT l.root_path, m.relative_path FROM models m \
-             JOIN libraries l ON l.id = m.library_id WHERE m.id = ?",
-        )
-        .bind(&model_id)
-        .fetch_optional(&db.pool)
-        .await?
-        .ok_or(crate::error::AppError::NotFound)?
-    };
+    let pool = state.db.lock().await.pool.clone();
+    let file = model_file(&pool, &model_id).await?;
 
-    let root_canon = std::path::Path::new(&root)
-        .canonicalize()
-        .map_err(|_| crate::error::AppError::NotFound)?;
-    let target = root_canon.join(&relative_path);
-    let target_canon = target
-        .canonicalize()
-        .map_err(|_| crate::error::AppError::NotFound)?;
-
-    if !target_canon.starts_with(&root_canon) {
-        return Err(crate::error::AppError::InvalidInput(
-            "Resolved path escapes the library root".into(),
-        ));
-    }
-
-    let meta = std::fs::metadata(&target_canon)?;
+    let meta = std::fs::metadata(&file)?;
     if meta.len() > MAX_VIEWER_BYTES {
         return Err(crate::error::AppError::InvalidInput(format!(
             "File too large to preview ({} MiB)",
@@ -192,7 +207,7 @@ pub async fn read_model_file(
 
     // Return raw bytes (ArrayBuffer on the JS side) rather than a JSON number[],
     // which would inflate the payload ~4x and cost a parse on a multi-MB mesh.
-    Ok(tauri::ipc::Response::new(std::fs::read(&target_canon)?))
+    Ok(tauri::ipc::Response::new(std::fs::read(&file)?))
 }
 
 /// Trigger a scan of a library. Progress is streamed to the frontend via the
@@ -502,13 +517,52 @@ mod tests {
         let untagged = list_models_in(&pool, "lib", None, true, None)
             .await
             .unwrap();
-        assert_eq!(names(untagged), ["bare", "bare too"]);
+        assert_eq!(names(untagged), ["bare", "bare too", "suggested"]);
         let searched = list_models_in(&pool, "lib", None, true, Some("too".into())).await;
         assert_eq!(names(searched.unwrap()), ["bare too"]);
         let all = list_models_in(&pool, "lib", None, false, None)
             .await
             .unwrap();
         assert_eq!(all.len(), 4);
-        assert_eq!(count_untagged_in(&pool, "lib").await.unwrap(), 2);
+        assert_eq!(count_untagged_in(&pool, "lib").await.unwrap(), 3);
+
+        for (accepted, expected) in [(true, "tagged"), (false, "suggested")] {
+            let found = list_models_in(&pool, "lib", Some(("t", accepted)), false, None).await;
+            assert_eq!(names(found.unwrap()), [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_file_is_found_only_inside_its_library() {
+        let pool = crate::db::memory_pool().await;
+        let top = std::env::temp_dir().join(format!("catwalk-file-{}", uuid::Uuid::new_v4()));
+        let root = top.join("library");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("in.stl"), "x").unwrap();
+        std::fs::write(top.join("out.stl"), "x").unwrap();
+        sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES ('lib', 'lib', ?)")
+            .bind(root.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        for path in ["sub/in.stl", "../out.stl", "gone.stl"] {
+            sqlx::query(
+                "INSERT INTO models (id, library_id, relative_path, filename, extension, size_bytes, modified_at) \
+                 VALUES (?1, 'lib', ?1, ?1, 'stl', 1, 'now')",
+            )
+            .bind(path)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        use crate::error::AppError::{InvalidInput, NotFound};
+        let found = model_file(&pool, "sub/in.stl").await.unwrap();
+        assert_eq!(found, root.join("sub").join("in.stl"));
+        assert!(!found.to_string_lossy().contains("?"));
+        let outside = model_file(&pool, "../out.stl").await;
+        assert!(matches!(outside, Err(InvalidInput(_))));
+        assert!(matches!(model_file(&pool, "gone.stl").await, Err(NotFound)));
+        assert!(matches!(model_file(&pool, "nobody").await, Err(NotFound)));
+        std::fs::remove_dir_all(&top).ok();
     }
 }

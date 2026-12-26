@@ -453,6 +453,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 5.0.1",
+ "gio",
  "quick-xml",
  "serde",
  "serde_json",

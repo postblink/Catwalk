@@ -49,7 +49,8 @@
     <button
       class="-mr-0.5 rounded-full p-0.5 hover:bg-white/10"
       onclick={onConfirm}
-      title="Confirm tag"
+      title="Add this tag"
+      aria-label="Add suggested tag {name}"
     >
       <Check size={11} />
     </button>
@@ -58,7 +59,8 @@
     <button
       class="-mr-0.5 rounded-full p-0.5 hover:bg-white/10"
       onclick={onRemove}
-      title="Remove tag"
+      title={confirmed ? "Remove tag" : "Dismiss suggestion"}
+      aria-label={confirmed ? `Remove tag ${name}` : `Dismiss suggested tag ${name}`}
     >
       <X size={11} />
     </button>

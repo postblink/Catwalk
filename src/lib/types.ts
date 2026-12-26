@@ -103,12 +103,20 @@ export type SmartCollection = {
   created_at: string;
 };
 
+/** An app that models can be opened in. */
+export type Slicer = {
+  id: string;
+  name: string;
+};
+
 // The shape encoded into SmartCollection.query.
 export type SavedSearch = {
   q: string;
   tagId: string | null;
   /** Only models with no tags. Missing in searches saved before 0.2.0. */
   untagged?: boolean;
+  /** Models the tag is only suggested for. Missing in searches saved before 0.2.0. */
+  suggested?: boolean;
 };
 
 export type ScanProgress = {

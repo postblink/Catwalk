@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDuration } from "./format";
+import { formatDuration, databaseTime } from "./format";
 
 describe("formatDuration", () => {
   it("formats hours and minutes", () => {
@@ -18,5 +18,15 @@ describe("formatDuration", () => {
     expect(formatDuration(7199)).toBe("2h");
     expect(formatDuration(5370)).toBe("1h 30m");
     expect(formatDuration(3569)).toBe("59m");
+  });
+});
+
+describe("databaseTime", () => {
+  it("reads SQLite's own times as UTC, whatever the local time zone", () => {
+    expect(databaseTime("2026-12-26 00:05:53").toISOString()).toBe("2026-12-26T00:05:53.000Z");
+  });
+
+  it("leaves times that name their zone alone", () => {
+    expect(databaseTime("2026-12-25T18:05:51-06:00").toISOString()).toBe("2026-12-26T00:05:51.000Z");
   });
 });

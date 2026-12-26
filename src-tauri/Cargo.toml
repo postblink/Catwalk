@@ -37,6 +37,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri-plugin-updater = "~2.12"
 tauri-plugin-process = "~2.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The version GTK already brings in: knows which apps are installed.
+gio = "0.18"
+
 [dev-dependencies]
 # Mock runtime for the startup test. A cfg-only feature: no new crates.
 tauri = { version = "2", features = ["test"] }
