@@ -2,7 +2,7 @@ name: release
 
 # Build native installers for every platform and attach them to a GitHub
 # release whenever a version tag is pushed (e.g. `v0.1.0`, `v0.1.0-preview.1`).
-# Can also be kicked off manually from the Actions tab.
+# Can also be started again by hand from the Actions tab, on that tag.
 on:
   push:
     tags:
@@ -16,11 +16,29 @@ permissions:
 # No dependency/build caches here on purpose: this workflow publishes release
 # artifacts, and a poisoned cache entry could end up inside a shipped installer.
 jobs:
+  # Installed copies compare versions to decide whether to update, so the tag and
+  # the app have to agree before anything is built.
+  version:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the app's version
+        run: |
+          version="v$(jq -r .version src-tauri/tauri.conf.json)"
+          if [ "$GITHUB_REF" != "refs/tags/$version" ]; then
+            echo "::error::This is $GITHUB_REF, but the app says it is $version."
+            exit 1
+          fi
+
   checks:
     uses: ./.github/workflows/ci.yml
 
   build:
-    needs: checks
+    needs: [version, checks]
     strategy:
       fail-fast: false
       matrix:
@@ -106,4 +124,31 @@ jobs:
           # half-populated release. Review the assets, then publish from the UI.
           releaseDraft: true
           prerelease: false
+          # The three builds would overwrite each other's update feed. It's written
+          # once below, when all of them are done.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+  # Without latest.json on the release, installed copies never see the update.
+  feed:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Check every update and write the feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --dir files
+          node scripts/update-feed.mjs files "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" files/latest.json --clobber
