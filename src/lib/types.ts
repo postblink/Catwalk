@@ -103,6 +103,12 @@ export type SmartCollection = {
   created_at: string;
 };
 
+/** An app that models can be opened in. */
+export type Slicer = {
+  id: string;
+  name: string;
+};
+
 // The shape encoded into SmartCollection.query.
 export type SavedSearch = {
   q: string;

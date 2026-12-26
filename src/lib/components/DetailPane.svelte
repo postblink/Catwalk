@@ -4,6 +4,7 @@
   import type { ModelRow, ModelMetadata, ModelTag } from "$lib/types";
   import { formatBytes, extColor, formatDuration, formatDimensions, databaseTime } from "$lib/format";
   import ModelViewer from "./ModelViewer.svelte";
+  import OpenWith from "./OpenWith.svelte";
   import TagChip from "./TagChip.svelte";
 
   let {
@@ -146,6 +147,7 @@
   </div>
 
   <div class="flex-1 overflow-y-auto p-4">
+    <OpenWith modelId={model.id} />
     <dl class="space-y-2.5 text-sm">
       <div class="flex justify-between">
         <dt class="text-muted">Format</dt>
