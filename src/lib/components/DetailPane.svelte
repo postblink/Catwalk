@@ -249,6 +249,8 @@
           type="submit"
           class="flex shrink-0 items-center gap-1 rounded-md bg-surface-overlay px-2 py-1 text-sm text-fg hover:bg-border-strong disabled:opacity-50"
           disabled={addingTag || !newTagName.trim()}
+          aria-label="Add tag"
+          title="Add tag"
         >
           <Plus size={14} />
         </button>

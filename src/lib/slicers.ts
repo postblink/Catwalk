@@ -1,6 +1,6 @@
 import type { Slicer } from "$lib/types";
 
-const LAST_USED_KEY = "catwalk:last-slicer";
+const LAST_USED_KEY = "catwalk.slicer.last";
 
 /** The slicer to put on the button: the last one used, or the first one found. */
 export function preferredSlicer(slicers: Slicer[], lastUsed: string | null): Slicer | null {

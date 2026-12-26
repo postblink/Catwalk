@@ -38,26 +38,42 @@ pub struct ModelTag {
 }
 
 /// List tags in use, optionally scoped to one library, ordered by frequency.
+/// Suggestions nobody has accepted aren't tags yet: see `list_suggested_tags`.
 #[tauri::command]
 pub async fn list_tags(
     state: State<'_, AppState>,
     library_id: Option<String>,
 ) -> AppResult<Vec<TagCount>> {
     let db = state.db.lock().await;
-    list_tags_in(&db.pool, library_id.as_deref()).await
+    list_tags_in(&db.pool, library_id.as_deref(), true).await
 }
 
-async fn list_tags_in(pool: &SqlitePool, library_id: Option<&str>) -> AppResult<Vec<TagCount>> {
+/// Tags that were only suggested, with how many models each is suggested for.
+#[tauri::command]
+pub async fn list_suggested_tags(
+    state: State<'_, AppState>,
+    library_id: String,
+) -> AppResult<Vec<TagCount>> {
+    let db = state.db.lock().await;
+    list_tags_in(&db.pool, Some(&library_id), false).await
+}
+
+async fn list_tags_in(
+    pool: &SqlitePool,
+    library_id: Option<&str>,
+    accepted: bool,
+) -> AppResult<Vec<TagCount>> {
     let rows = sqlx::query_as::<_, TagCount>(
         "SELECT t.id, t.name, t.color, t.category, COUNT(mt.model_id) AS count \
          FROM tags t \
          JOIN model_tags mt ON mt.tag_id = t.id \
          JOIN models m ON m.id = mt.model_id \
-         WHERE (?1 IS NULL OR m.library_id = ?1) \
+         WHERE (?1 IS NULL OR m.library_id = ?1) AND mt.confirmed = ?2 \
          GROUP BY t.id, t.name, t.color, t.category \
          ORDER BY count DESC, t.name COLLATE NOCASE ASC",
     )
     .bind(library_id)
+    .bind(accepted)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -252,6 +268,42 @@ async fn confirm_model_tag_in(pool: &SqlitePool, model_id: &str, tag_id: &str) -
     Ok(())
 }
 
+/// Accept or dismiss one suggested tag on many models at once, all or nothing.
+/// Tags that were already accepted are never touched.
+#[tauri::command]
+pub async fn answer_suggestion(
+    state: State<'_, AppState>,
+    model_ids: Vec<String>,
+    tag_id: String,
+    accept: bool,
+) -> AppResult<()> {
+    let db = state.db.lock().await;
+    answer_suggestion_in(&db.pool, &model_ids, &tag_id, accept).await
+}
+
+async fn answer_suggestion_in(
+    pool: &SqlitePool,
+    model_ids: &[String],
+    tag_id: &str,
+    accept: bool,
+) -> AppResult<()> {
+    let sql = if accept {
+        "UPDATE model_tags SET confirmed = 1 WHERE model_id = ? AND tag_id = ? AND confirmed = 0"
+    } else {
+        "DELETE FROM model_tags WHERE model_id = ? AND tag_id = ? AND confirmed = 0"
+    };
+    let mut tx = pool.begin().await?;
+    for model_id in model_ids {
+        sqlx::query(sql)
+            .bind(model_id)
+            .bind(tag_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Remove a tag from a model.
 #[tauri::command]
 pub async fn remove_model_tag(
@@ -361,11 +413,11 @@ mod tests {
         .unwrap();
         create_and_add_tag_in(&pool, "b1", "Vase").await.unwrap();
 
-        let all = list_tags_in(&pool, None).await.unwrap();
+        let all = list_tags_in(&pool, None, true).await.unwrap();
         let summary: Vec<(&str, i64)> = all.iter().map(|t| (t.name.as_str(), t.count)).collect();
         assert_eq!(summary, vec![("Gear", 3), ("Vase", 1)]);
 
-        let only_a = list_tags_in(&pool, Some("a")).await.unwrap();
+        let only_a = list_tags_in(&pool, Some("a"), true).await.unwrap();
         let summary: Vec<(&str, i64)> = only_a.iter().map(|t| (t.name.as_str(), t.count)).collect();
         assert_eq!(summary, vec![("Gear", 2)]);
     }
@@ -438,5 +490,48 @@ mod tests {
         assert_eq!(tags[0].tag_id, "t-man");
         // The tag row itself stays; only the assignment goes.
         assert_eq!(tag_count(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn suggestions_stay_apart_until_they_are_answered() {
+        let pool = memory_pool().await;
+        seed_library(&pool, "lib").await;
+        for id in ["m1", "m2", "m3", "m4"] {
+            seed_model(&pool, id, "lib").await;
+        }
+        sqlx::query("INSERT INTO tags (id, name) VALUES ('mini', 'Mini')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO model_tags (model_id, tag_id, source, confirmed) VALUES \
+             ('m1', 'mini', 'manual', 1), ('m2', 'mini', 'auto-tier2', 0), \
+             ('m3', 'mini', 'auto-tier2', 0), ('m4', 'mini', 'auto-tier2', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        async fn counts(pool: &SqlitePool) -> (i64, i64) {
+            let count = |tags: Vec<TagCount>| tags.first().map_or(0, |t| t.count);
+            (
+                count(list_tags_in(pool, Some("lib"), true).await.unwrap()),
+                count(list_tags_in(pool, Some("lib"), false).await.unwrap()),
+            )
+        }
+        assert_eq!(counts(&pool).await, (1, 3));
+
+        // Only the models named are answered for, and only their suggestions.
+        let some = ["m1".to_string(), "m2".to_string()];
+        answer_suggestion_in(&pool, &some, "mini", false)
+            .await
+            .unwrap();
+        assert_eq!(counts(&pool).await, (1, 2));
+        let rest = ["m3".to_string(), "m4".to_string()];
+        answer_suggestion_in(&pool, &rest, "mini", true)
+            .await
+            .unwrap();
+        assert_eq!(counts(&pool).await, (3, 0));
+        let kept = list_model_tags_in(&pool, "m3").await.unwrap();
+        assert_eq!(kept[0].source, "auto-tier2");
     }
 }

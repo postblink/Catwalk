@@ -115,6 +115,8 @@ export type SavedSearch = {
   tagId: string | null;
   /** Only models with no tags. Missing in searches saved before 0.2.0. */
   untagged?: boolean;
+  /** Models the tag is only suggested for. Missing in searches saved before 0.2.0. */
+  suggested?: boolean;
 };
 
 export type ScanProgress = {

@@ -97,6 +97,8 @@ pub fn run() {
             open_with::open_in_slicer,
             open_with::show_in_folder,
             tags::list_tags,
+            tags::list_suggested_tags,
+            tags::answer_suggestion,
             tags::list_model_tags,
             tags::add_model_tag,
             tags::create_and_add_tag,

@@ -2,7 +2,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { Library, DatabaseBackup, CircleArrowUp, ArrowDown, ArrowUp, ChevronDown, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle, Plus, Settings } from "lucide-svelte";
+  import { Library, DatabaseBackup, CircleArrowUp, ArrowDown, ArrowUp, ChevronDown, ChevronRight, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle, Plus, Settings } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { confirm, open } from "@tauri-apps/plugin-dialog";
   import type {
@@ -85,6 +85,15 @@
 
   let tags = $state<TagCount[]>([]);
   let selectedTagId = $state<string | null>(null);
+  // The selected tag is one Catwalk only suggested: show the models it's
+  // suggested for, and offer to add it.
+  let suggestedOnly = $state(false);
+  let suggestions = $state<TagCount[]>([]);
+  let suggestionsOpen = $state(false);
+  let answering = $state(false);
+  const openSuggestion = $derived(
+    suggestedOnly ? (suggestions.find((t) => t.id === selectedTagId) ?? null) : null,
+  );
   // Show only models with no tags. Never on together with a selected tag.
   let untaggedOnly = $state(false);
   let untaggedCount = $state(0);
@@ -120,6 +129,7 @@
       const rows = await invoke<ModelRow[]>("list_models", {
         libraryId,
         tagId: selectedTagId,
+        suggested: suggestedOnly,
         untagged: untaggedOnly,
         query: searchQuery.trim() || null,
       });
@@ -199,6 +209,7 @@
   // Back to the whole library, whatever was narrowing it.
   function showAll() {
     selectedTagId = null;
+    suggestedOnly = false;
     untaggedOnly = false;
     selectedIds = [];
     clearSearch();
@@ -210,18 +221,22 @@
 
   async function loadTags(libraryId: string) {
     try {
-      [tags, untaggedCount] = await Promise.all([
+      [tags, suggestions, untaggedCount] = await Promise.all([
         invoke<TagCount[]>("list_tags", { libraryId }),
+        invoke<TagCount[]>("list_suggested_tags", { libraryId }),
         invoke<number>("count_untagged_models", { libraryId }),
       ]);
     } catch {
       tags = [];
+      suggestions = [];
       untaggedCount = 0;
     }
   }
 
-  function toggleTag(id: string) {
-    selectedTagId = selectedTagId === id ? null : id;
+  function toggleTag(id: string, suggested = false) {
+    const off = selectedTagId === id && suggestedOnly === suggested;
+    selectedTagId = off ? null : id;
+    suggestedOnly = suggested && !off;
     untaggedOnly = false;
     selectedIds = [];
     if (active) loadModels(active.id);
@@ -230,8 +245,29 @@
   function toggleUntagged() {
     untaggedOnly = !untaggedOnly;
     selectedTagId = null;
+    suggestedOnly = false;
     selectedIds = [];
     if (active) loadModels(active.id);
+  }
+
+  // Add or dismiss the open suggestion on the models in view, and no others:
+  // a search can narrow them down first.
+  async function answerSuggestion(accept: boolean) {
+    if (!openSuggestion || answering || loadingModels) return;
+    answering = true;
+    try {
+      await invoke("answer_suggestion", {
+        modelIds: models.map((m) => m.id),
+        tagId: openSuggestion.id,
+        accept,
+      });
+      await onTagsChanged();
+    } catch (e) {
+      console.error("answering a suggestion failed", e);
+      actionError = String(e);
+    } finally {
+      answering = false;
+    }
   }
 
   // Apply a tag (by name, created if new) to every selected model at once.
@@ -244,6 +280,7 @@
       await onTagsChanged();
     } catch (e) {
       console.error("bulk tag failed", e);
+      actionError = String(e);
     }
   }
 
@@ -259,7 +296,7 @@
   async function saveCollection() {
     const name = newCollectionName.trim();
     if (!name) return;
-    const payload: SavedSearch = { q: searchQuery.trim(), tagId: selectedTagId, untagged: untaggedOnly };
+    const payload: SavedSearch = { q: searchQuery.trim(), tagId: selectedTagId, untagged: untaggedOnly, suggested: suggestedOnly };
     try {
       const created = await invoke<SmartCollection>("create_collection", {
         name,
@@ -285,6 +322,9 @@
     }
     searchQuery = parsed.q ?? "";
     selectedTagId = parsed.tagId ?? null;
+    // Before 0.2.0 a suggestion could be saved as if it were a tag.
+    const hasTag = (list: TagCount[]) => list.some((t) => t.id === selectedTagId);
+    suggestedOnly = parsed.suggested ?? (!hasTag(tags) && hasTag(suggestions));
     untaggedOnly = parsed.untagged === true && selectedTagId === null;
     selectedIds = [];
     if (searchTimer) clearTimeout(searchTimer);
@@ -306,9 +346,14 @@
     const id = active.id;
     await loadTags(id);
     if (openId !== id) return;
-    // Taking a tag off its last model drops it from the sidebar. Filtering by
-    // it any longer would show an empty library with no sign of why.
-    if (selectedTagId && !tags.some((t) => t.id === selectedTagId)) selectedTagId = null;
+    // Taking a tag off its last model, or answering the last suggestion of it,
+    // drops it from the sidebar. Filtering by it any longer would show an empty
+    // library with no sign of why.
+    const listed = suggestedOnly ? suggestions : tags;
+    if (selectedTagId && !listed.some((t) => t.id === selectedTagId)) {
+      selectedTagId = null;
+      suggestedOnly = false;
+    }
     if (untaggedCount === 0) untaggedOnly = false;
     await loadModels(id);
   }
@@ -379,6 +424,7 @@
     untrack(() => {
       selectedIds = [];
       selectedTagId = null;
+      suggestedOnly = false;
       untaggedOnly = false;
       searchQuery = "";
       stopWarming(); // drop the previous library's warm queue
@@ -461,7 +507,7 @@
         {#if selectedTagId || untaggedOnly}
           <button
             class="flex items-center gap-0.5 text-xs text-muted hover:text-fg"
-            onclick={() => (selectedTagId ? toggleTag(selectedTagId) : toggleUntagged())}
+            onclick={() => (selectedTagId ? toggleTag(selectedTagId, suggestedOnly) : toggleUntagged())}
             title="Clear filter"
           >
             <X size={11} /> Clear
@@ -489,7 +535,7 @@
       {:else}
         {#each tags as tag (tag.id)}
           <button
-            class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-overlay {selectedTagId === tag.id ? 'bg-surface-overlay text-fg' : 'text-muted'}"
+            class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-surface-overlay {selectedTagId === tag.id && !suggestedOnly ? 'bg-surface-overlay text-fg' : 'text-muted'}"
             onclick={() => toggleTag(tag.id)}
           >
             <span class="size-2 shrink-0 rounded-full" style="background-color: {tagHex(tag.color)}"></span>
@@ -497,6 +543,30 @@
             <span class="ml-auto shrink-0 text-xs text-muted">{tag.count}</span>
           </button>
         {/each}
+      {/if}
+      {#if suggestions.length > 0}
+        <button
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm text-muted hover:bg-surface-overlay"
+          onclick={() => (suggestionsOpen = !suggestionsOpen)}
+          aria-expanded={suggestionsOpen}
+          title="Tags guessed from file names and slicer settings"
+        >
+          <ChevronRight size={14} class="-mx-[3px] shrink-0 transition-transform {suggestionsOpen ? 'rotate-90' : ''}" />
+          <span class="truncate">Suggested tags</span>
+          <span class="ml-auto shrink-0 text-xs">{suggestions.length}</span>
+        </button>
+        {#if suggestionsOpen}
+          {#each suggestions as tag (tag.id)}
+            <button
+              class="flex w-full items-center gap-2 rounded-md py-1.5 pl-6 pr-2 text-left text-sm hover:bg-surface-overlay {openSuggestion?.id === tag.id ? 'bg-surface-overlay text-fg' : 'text-muted'}"
+              onclick={() => toggleTag(tag.id, true)}
+            >
+              <span class="size-2 shrink-0 rounded-full border" style="border-color: {tagHex(tag.color)}"></span>
+              <span class="truncate">{tag.name}</span>
+              <span class="ml-auto shrink-0 text-xs text-muted">{tag.count}</span>
+            </button>
+          {/each}
+        {/if}
       {/if}
 
       <div class="mt-4 flex items-center justify-between px-2 py-1">
@@ -677,6 +747,29 @@
         <div class="h-1 w-full overflow-hidden rounded-full bg-surface-overlay">
           <div class="h-full bg-primary transition-all" style="width: {pct}%"></div>
         </div>
+      </div>
+    {/if}
+
+    {#if openSuggestion && models.length > 0 && !loadingModels}
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-surface-raised px-6 py-2 text-sm">
+        <span>
+          Suggested for {models.length === 1 ? "this model" : `these ${models.length} models`}:
+          <span class="font-medium">{openSuggestion.name}</span>
+        </span>
+        <button
+          class="rounded-md bg-primary px-3 py-1 font-medium text-primary-fg disabled:opacity-50"
+          onclick={() => answerSuggestion(true)}
+          disabled={answering}
+        >
+          {models.length === 1 ? "Add tag" : `Add tag to all ${models.length}`}
+        </button>
+        <button
+          class="rounded-md border border-border px-3 py-1 hover:bg-surface-overlay disabled:opacity-50"
+          onclick={() => answerSuggestion(false)}
+          disabled={answering}
+        >
+          {models.length === 1 ? "Dismiss" : `Dismiss all ${models.length}`}
+        </button>
       </div>
     {/if}
 

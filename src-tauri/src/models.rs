@@ -61,24 +61,30 @@ pub async fn get_model_metadata(
 
 /// List models in a library, optionally filtered by a tag (or by having none)
 /// and/or a free-text query (case-insensitive substring of the filename or
-/// relative path), ordered by filename.
+/// relative path), ordered by filename. With `suggested`, the tag filter finds
+/// the models it was only suggested for.
 #[tauri::command]
 pub async fn list_models(
     state: State<'_, AppState>,
     library_id: String,
     tag_id: Option<String>,
+    suggested: Option<bool>,
     untagged: Option<bool>,
     query: Option<String>,
 ) -> AppResult<Vec<ModelRow>> {
     let db = state.db.lock().await;
+    let tag = tag_id
+        .as_deref()
+        .map(|id| (id, !suggested.unwrap_or(false)));
     let untagged = untagged.unwrap_or(false);
-    list_models_in(&db.pool, &library_id, tag_id.as_deref(), untagged, query).await
+    list_models_in(&db.pool, &library_id, tag, untagged, query).await
 }
 
 async fn list_models_in(
     pool: &sqlx::SqlitePool,
     library_id: &str,
-    tag_id: Option<&str>,
+    // The tag's id, and whether it has to be accepted or only suggested.
+    tag: Option<(&str, bool)>,
     untagged: bool,
     query: Option<String>,
 ) -> AppResult<Vec<ModelRow>> {
@@ -106,24 +112,26 @@ async fn list_models_in(
          WHERE m.library_id = ?1 \
          AND (?2 IS NULL OR EXISTS ( \
              SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id AND mt.tag_id = ?2 \
+             AND mt.confirmed = ?5 \
          )) \
          AND (?3 IS NULL OR m.filename LIKE ?3 ESCAPE '\\' \
               OR m.relative_path LIKE ?3 ESCAPE '\\') \
          AND (NOT ?4 OR NOT EXISTS ( \
-             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id \
+             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id AND mt.confirmed = 1 \
          )) \
          ORDER BY m.filename COLLATE NOCASE ASC",
     )
     .bind(library_id)
-    .bind(tag_id)
+    .bind(tag.map(|(id, _)| id))
     .bind(&like)
     .bind(untagged)
+    .bind(tag.is_none_or(|(_, accepted)| accepted))
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-/// How many of a library's models have no tags, not even a suggested one.
+/// How many of a library's models have no tags. Suggestions don't count.
 #[tauri::command]
 pub async fn count_untagged_models(
     state: State<'_, AppState>,
@@ -136,7 +144,8 @@ pub async fn count_untagged_models(
 async fn count_untagged_in(pool: &sqlx::SqlitePool, library_id: &str) -> AppResult<i64> {
     Ok(sqlx::query_scalar(
         "SELECT COUNT(*) FROM models m WHERE m.library_id = ? \
-         AND NOT EXISTS (SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id)",
+         AND NOT EXISTS ( \
+             SELECT 1 FROM model_tags mt WHERE mt.model_id = m.id AND mt.confirmed = 1)",
     )
     .bind(library_id)
     .fetch_one(pool)
@@ -508,14 +517,19 @@ mod tests {
         let untagged = list_models_in(&pool, "lib", None, true, None)
             .await
             .unwrap();
-        assert_eq!(names(untagged), ["bare", "bare too"]);
+        assert_eq!(names(untagged), ["bare", "bare too", "suggested"]);
         let searched = list_models_in(&pool, "lib", None, true, Some("too".into())).await;
         assert_eq!(names(searched.unwrap()), ["bare too"]);
         let all = list_models_in(&pool, "lib", None, false, None)
             .await
             .unwrap();
         assert_eq!(all.len(), 4);
-        assert_eq!(count_untagged_in(&pool, "lib").await.unwrap(), 2);
+        assert_eq!(count_untagged_in(&pool, "lib").await.unwrap(), 3);
+
+        for (accepted, expected) in [(true, "tagged"), (false, "suggested")] {
+            let found = list_models_in(&pool, "lib", Some(("t", accepted)), false, None).await;
+            assert_eq!(names(found.unwrap()), [expected]);
+        }
     }
 
     #[tokio::test]
