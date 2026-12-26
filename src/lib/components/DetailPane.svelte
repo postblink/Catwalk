@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { X, Plus } from "lucide-svelte";
   import type { ModelRow, ModelMetadata, ModelTag } from "$lib/types";
-  import { formatBytes, extColor, formatDuration, formatDimensions } from "$lib/format";
+  import { formatBytes, extColor, formatDuration, formatDimensions, databaseTime } from "$lib/format";
   import ModelViewer from "./ModelViewer.svelte";
   import TagChip from "./TagChip.svelte";
 
@@ -208,7 +208,7 @@
       </div>
       <div class="flex justify-between gap-4">
         <dt class="shrink-0 text-muted">Indexed</dt>
-        <dd class="truncate">{new Date(model.indexed_at).toLocaleString()}</dd>
+        <dd class="truncate">{databaseTime(model.indexed_at).toLocaleString()}</dd>
       </div>
       {#if model.byte_hash}
         <div>

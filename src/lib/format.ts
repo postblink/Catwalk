@@ -46,3 +46,11 @@ export function formatDimensions(
   );
   return `${dims[0]} × ${dims[1]} × ${dims[2]} mm`;
 }
+
+/**
+ * Read a time written by the database itself. SQLite's `datetime('now')` is UTC
+ * but doesn't say so, and `new Date` would take it for local time.
+ */
+export function databaseTime(value: string): Date {
+  return new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value) ? `${value.replace(" ", "T")}Z` : value);
+}
