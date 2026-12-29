@@ -34,7 +34,7 @@ pub async fn list_slicers(state: State<'_, AppState>) -> AppResult<Vec<Slicer>> 
     Ok(tell_apart(slicers))
 }
 
-/// Pick an app that wasn't found. `None` means the dialog was cancelled.
+/// Pick an app that wasn't found. `None` means the dialog was canceled.
 #[tauri::command]
 pub async fn choose_slicer(
     app: tauri::AppHandle,
@@ -165,7 +165,7 @@ fn app_name(app: &Path) -> String {
         .into_owned()
 }
 
-// ---- Recognising slicers ----
+// ---- Recognizing slicers ----
 
 /// Known slicers, in the order they're offered. The first column is the name
 /// with everything but letters and digits removed.

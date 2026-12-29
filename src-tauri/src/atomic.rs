@@ -200,7 +200,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The sweep has to recognise exactly the names `write_atomic` creates.
+    /// The sweep has to recognize exactly the names `write_atomic` creates.
     #[test]
     fn sweep_recognises_the_names_write_atomic_uses() {
         assert!(is_temp_name(&temp_name("abc.bin")));
