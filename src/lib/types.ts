@@ -7,6 +7,9 @@ export type Library = {
    *  or on an unplugged drive). Every model read fails in that state, so the UI
    *  explains it once instead of erroring per click. */
   root_exists: boolean;
+  /** True when the folder didn't answer in time, like a NAS that's asleep or
+   *  disconnected. root_exists is false as well. */
+  root_silent: boolean;
 };
 
 /** How many of a library's indexed files sit at the same path in a folder. */

@@ -1,4 +1,5 @@
 use super::format::{detect_format, ModelFormat};
+use crate::disk::is_system_folder;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -27,7 +28,8 @@ pub struct Walk {
 
 /// Walk a library root and return all recognized model files.
 ///
-/// Hidden directories (dotfiles) are skipped. Symlinks are not followed to avoid
+/// Hidden directories (dotfiles) are skipped, and so are the recycle bins and
+/// other folders a NAS keeps for itself. Symlinks are not followed to avoid
 /// cycles and escaping the library root.
 ///
 /// An unreadable file or folder below the root is logged, counted, and skipped
@@ -40,7 +42,8 @@ pub fn walk_library(root: &Path) -> std::io::Result<Walk> {
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !is_hidden(e.path()));
+        // The library folder itself was chosen by hand, whatever it's called.
+        .filter_entry(|e| e.depth() == 0 || !is_skipped(e));
 
     for entry in walker {
         let entry = match entry {
@@ -119,9 +122,45 @@ pub fn walk_library(root: &Path) -> std::io::Result<Walk> {
     })
 }
 
-fn is_hidden(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.starts_with('.') && n != "." && n != "..")
-        .unwrap_or(false)
+fn is_skipped(entry: &walkdir::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    name.starts_with('.') || (entry.file_type().is_dir() && is_system_folder(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_and_system_folders_are_skipped_but_not_the_library_itself() {
+        // A library folder can be hidden, or even be a recycle bin.
+        let top = std::env::temp_dir().join(format!("catwalk-walk-{}", uuid::Uuid::new_v4()));
+        let root = top.join(".models");
+        for file in [
+            "keep.obj",
+            "Minis/keep.obj",
+            "#not recycle/keep.obj",
+            ".hidden/skip.obj",
+            "#recycle/skip.obj",
+            "Minis/@eaDir/skip.obj",
+            "$RECYCLE.BIN/skip.obj",
+            "._skip.obj",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "v 0 0 0\n").unwrap();
+        }
+        let mut found: Vec<String> = walk_library(&root)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            ["#not recycle/keep.obj", "Minis/keep.obj", "keep.obj"]
+        );
+        std::fs::remove_dir_all(&top).ok();
+    }
 }

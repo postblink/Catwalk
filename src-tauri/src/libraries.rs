@@ -1,3 +1,4 @@
+use crate::disk::{self, Folder};
 use crate::error::{AppError, AppResult};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -17,52 +18,74 @@ pub struct Library {
     /// renamed, or left on an unplugged drive would otherwise surface as a
     /// per-model "not found" on every click rather than one clear explanation.
     pub root_exists: bool,
+    /// The folder didn't answer in time, which is what a sleeping or
+    /// disconnected NAS looks like. `root_exists` is false as well.
+    pub root_silent: bool,
 }
 
 #[tauri::command]
 pub async fn list_libraries(state: State<'_, AppState>) -> AppResult<Vec<Library>> {
-    let db = state.db.lock().await;
+    let pool = state.db.lock().await.pool.clone();
     let rows = sqlx::query_as::<_, (String, String, String, String)>(
         "SELECT id, name, root_path, created_at FROM libraries ORDER BY created_at ASC",
     )
-    .fetch_all(&db.pool)
+    .fetch_all(&pool)
     .await?;
 
-    Ok(rows
-        .into_iter()
-        .map(|(id, name, root_path, created_at)| Library {
-            root_exists: std::path::Path::new(&root_path).is_dir(),
+    // All at once, so several silent drives take no longer than one.
+    let checks: Vec<_> = rows
+        .iter()
+        .map(|(_, _, root_path, _)| PathBuf::from(root_path))
+        .map(|root| tokio::spawn(async move { disk::check(&root).await }))
+        .collect();
+    let mut libraries = Vec::with_capacity(rows.len());
+    for ((id, name, root_path, created_at), check) in rows.into_iter().zip(checks) {
+        let folder = check.await.unwrap_or(Folder::Silent);
+        libraries.push(Library {
             id,
             name,
             root_path,
             created_at,
-        })
-        .collect())
+            root_exists: folder == Folder::Ready,
+            root_silent: folder == Folder::Silent,
+        });
+    }
+    Ok(libraries)
 }
 
 /// Check that `root_path` is a folder no other library already uses.
 async fn check_root(pool: &SqlitePool, root_path: &str, own_id: Option<&str>) -> AppResult<()> {
     let path = Path::new(root_path);
-    if !path.exists() {
-        return Err(AppError::InvalidInput(format!(
-            "Path does not exist: {root_path}"
-        )));
-    }
-    if !path.is_dir() {
-        return Err(AppError::InvalidInput(format!(
-            "Path is not a directory: {root_path}"
-        )));
+    match disk::check(path).await {
+        Folder::Ready => {}
+        Folder::Silent => return Err(disk::silent(path)),
+        Folder::Gone => {
+            return Err(AppError::InvalidInput(if path.exists() {
+                format!("Path is not a directory: {root_path}")
+            } else {
+                format!("Path does not exist: {root_path}")
+            }))
+        }
     }
 
     // Compare real locations, so a symlink or trailing slash doesn't slip by.
-    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let wanted = real(path);
+    // A drive that isn't answering can only be compared by its path.
+    async fn real(path: PathBuf) -> PathBuf {
+        if disk::check(&path).await != Folder::Ready {
+            return path;
+        }
+        let found = path.clone();
+        disk::in_background(move || Ok(found.canonicalize()?))
+            .await
+            .unwrap_or(path)
+    }
+    let wanted = real(path.to_path_buf()).await;
     let others: Vec<(String, String, String)> =
         sqlx::query_as("SELECT id, name, root_path FROM libraries")
             .fetch_all(pool)
             .await?;
     for (id, name, root) in others {
-        if own_id != Some(id.as_str()) && real(Path::new(&root)) == wanted {
+        if own_id != Some(id.as_str()) && real(root.into()).await == wanted {
             return Err(AppError::InvalidInput(format!(
                 "The library \"{name}\" already uses that folder"
             )));
@@ -109,6 +132,7 @@ async fn create(pool: &SqlitePool, name: &str, root_path: &str) -> AppResult<Lib
         created_at,
         // Checked just above.
         root_exists: true,
+        root_silent: false,
     })
 }
 
@@ -158,11 +182,14 @@ async fn check_folder(pool: &SqlitePool, id: &str, root_path: &str) -> AppResult
             .bind(id)
             .fetch_all(pool)
             .await?;
-    let root = Path::new(root_path);
-    Ok(FolderMatch {
-        indexed: paths.len(),
-        found: paths.iter().filter(|p| root.join(p).is_file()).count(),
+    let root = PathBuf::from(root_path);
+    disk::in_background(move || {
+        Ok(FolderMatch {
+            indexed: paths.len(),
+            found: paths.iter().filter(|p| root.join(p).is_file()).count(),
+        })
     })
+    .await
 }
 
 /// Point a library at another folder. The index is left alone: the next scan

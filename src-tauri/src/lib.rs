@@ -2,6 +2,7 @@ mod atomic;
 mod backup;
 mod collections;
 mod db;
+mod disk;
 mod error;
 mod libraries;
 mod models;
