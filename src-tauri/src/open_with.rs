@@ -4,6 +4,7 @@
 //! only ever names a slicer by its id: what gets started is always something
 //! found here, or an app picked in the system's own file dialog.
 
+use crate::disk::in_background;
 use crate::error::{AppError, AppResult};
 use crate::{models, AppState};
 use serde::Serialize;
@@ -24,7 +25,7 @@ pub struct Slicer {
 #[tauri::command]
 pub async fn list_slicers(state: State<'_, AppState>) -> AppResult<Vec<Slicer>> {
     let pool = state.db.lock().await.pool.clone();
-    let mut slicers = run_blocking(|| Ok(platform::find())).await?;
+    let mut slicers = in_background(|| Ok(platform::find())).await?;
     if let Some(app) = chosen_app(&pool).await? {
         if app.exists() && !slicers.iter().any(|s| Path::new(&s.id) == app) {
             slicers.push(chosen_slicer(&app));
@@ -41,7 +42,7 @@ pub async fn choose_slicer(
 ) -> AppResult<Option<Slicer>> {
     use tauri_plugin_dialog::DialogExt;
     let pool = state.db.lock().await.pool.clone();
-    let picked = run_blocking(move || {
+    let picked = in_background(move || {
         let dialog = app
             .dialog()
             .file()
@@ -77,7 +78,7 @@ pub async fn open_in_slicer(
         CHOSEN_ID => Some(chosen_app(&pool).await?.ok_or_else(slicer_gone)?),
         _ => None,
     };
-    run_blocking(move || match chosen {
+    in_background(move || match chosen {
         Some(app) => platform::start_app(&app, &file),
         None => platform::start_found(&slicer_id, &file),
     })
@@ -88,21 +89,13 @@ pub async fn open_in_slicer(
 pub async fn show_in_folder(state: State<'_, AppState>, model_id: String) -> AppResult<()> {
     let pool = state.db.lock().await.pool.clone();
     let file = file_on_disk(&pool, &model_id).await?;
-    run_blocking(move || {
+    in_background(move || {
         tauri_plugin_opener::reveal_item_in_dir(&file).map_err(|e| {
             tracing::warn!("couldn't show {} in its folder: {e}", file.display());
             AppError::InvalidInput("Couldn't open the folder.".into())
         })
     })
     .await
-}
-
-async fn run_blocking<T: Send + 'static>(
-    work: impl FnOnce() -> AppResult<T> + Send + 'static,
-) -> AppResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| AppError::Other(e.to_string()))?
 }
 
 async fn file_on_disk(pool: &SqlitePool, model_id: &str) -> AppResult<PathBuf> {

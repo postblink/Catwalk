@@ -1,6 +1,7 @@
 use super::format::ModelFormat;
 use super::hash::hash_file;
 use super::walk::{walk_library, DiscoveredFile};
+use crate::disk::{self, Folder};
 use crate::error::{AppError, AppResult};
 use crate::parsers::threemf;
 use crate::tagging;
@@ -68,10 +69,14 @@ where
         .ok_or(AppError::NotFound)?;
 
     let root_path = Path::new(&root);
-    if !root_path.is_dir() {
-        return Err(AppError::InvalidInput(format!(
-            "Library root no longer exists: {root}"
-        )));
+    match disk::check(root_path).await {
+        Folder::Ready => {}
+        Folder::Silent => return Err(disk::silent(root_path)),
+        Folder::Gone => {
+            return Err(AppError::InvalidInput(format!(
+                "Library root no longer exists: {root}"
+            )))
+        }
     }
 
     on_progress(ScanProgress {
@@ -472,14 +477,18 @@ fn without_files(rows: Vec<IndexedPath>, root: &Path, seen: &HashSet<String>) ->
         .filter(|row| !seen.contains(&row.relative_path))
         .filter(|row| {
             seen_lower.contains(&row.relative_path.to_lowercase())
-                || is_gone(&root.join(&row.relative_path))
+                || is_gone(root, &row.relative_path)
         })
         .collect()
 }
 
-fn is_gone(path: &Path) -> bool {
+/// A file in a NAS recycle bin has been deleted, even though it can be read.
+fn is_gone(root: &Path, relative_path: &str) -> bool {
     use std::io::ErrorKind;
-    match std::fs::symlink_metadata(path) {
+    if disk::in_system_folder(relative_path) {
+        return true;
+    }
+    match std::fs::symlink_metadata(root.join(relative_path)) {
         Ok(_) => false,
         Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
     }
@@ -747,12 +756,8 @@ async fn update_missing(
     Ok(gone.len())
 }
 
-/// Give a model's tags and notes to an identical file, if there is one.
-///
-/// Copy a file, scan, then delete the original, and the tags are left on the
-/// original's entry. Suggestions nobody accepted aren't passed on, and nothing
-/// the copy already has is replaced.
-async fn hand_over_to_copy(tx: &mut sqlx::SqliteConnection, id: &str) -> AppResult<()> {
+/// Find a model with the same contents to take over another one's tags.
+async fn identical_copy(pool: &SqlitePool, id: &str) -> AppResult<Option<String>> {
     // A copy in the same library with the same filename is the likeliest heir.
     let copies: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT c.id, l.root_path, c.relative_path FROM models m \
@@ -762,15 +767,27 @@ async fn hand_over_to_copy(tx: &mut sqlx::SqliteConnection, id: &str) -> AppResu
          ORDER BY c.library_id <> m.library_id, c.filename <> m.filename, c.relative_path",
     )
     .bind(id)
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
-    let Some((copy, _, _)) = copies
-        .iter()
-        .find(|(_, root, relative_path)| Path::new(root).join(relative_path).is_file())
-    else {
-        return Ok(());
-    };
+    let mut out_of_reach = None;
+    for (copy, root, relative_path) in copies {
+        let root = Path::new(&root);
+        if disk::check(root).await != Folder::Ready {
+            // It was there at the last scan. That beats losing the tags.
+            out_of_reach.get_or_insert(copy);
+        } else if root.join(&relative_path).is_file() && !disk::in_system_folder(&relative_path) {
+            return Ok(Some(copy));
+        }
+    }
+    Ok(out_of_reach)
+}
 
+/// Give a model's tags and notes to an identical file.
+///
+/// Copy a file, scan, then delete the original, and the tags are left on the
+/// original's entry. Suggestions nobody accepted aren't passed on, and nothing
+/// the copy already has is replaced.
+async fn hand_over(tx: &mut sqlx::SqliteConnection, id: &str, copy: &str) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO model_tags (model_id, tag_id, source, confidence, confirmed, created_at) \
          SELECT ?, tag_id, source, confidence, 1, created_at FROM model_tags \
@@ -808,11 +825,13 @@ pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<us
         .await?
         .ok_or(AppError::NotFound)?;
     let root = Path::new(&root);
-    if !root.is_dir() {
-        return Err(AppError::InvalidInput(
+    match disk::check(root).await {
+        Folder::Ready => {}
+        Folder::Silent => return Err(disk::silent(root)),
+        Folder::Gone => return Err(AppError::InvalidInput(
             "The library folder isn't available, so Catwalk can't tell which files are really gone"
                 .into(),
-        ));
+        )),
     }
 
     let models: Vec<(String, String, bool)> = sqlx::query_as(
@@ -826,7 +845,7 @@ pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<us
     // every file looks deleted. Nobody wants that cleaned up.
     if models
         .iter()
-        .all(|(_, relative_path, _)| is_gone(&root.join(relative_path)))
+        .all(|(_, relative_path, _)| is_gone(root, relative_path))
     {
         return Err(AppError::InvalidInput(
             "None of this library's files can be found, so its drive may not be connected. \
@@ -835,20 +854,27 @@ pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<us
         ));
     }
 
-    let mut tx = pool.begin().await?;
-    let mut removed = 0;
+    // Settle everything that needs the drive before changing the database. A
+    // drive that stops answering halfway would otherwise lock it.
+    let mut removals: Vec<(String, Option<String>)> = Vec::new();
     for (id, relative_path, marked) in models {
-        if marked && is_gone(&root.join(&relative_path)) {
-            hand_over_to_copy(&mut tx, &id).await?;
-            sqlx::query("DELETE FROM models WHERE id = ?")
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
-            removed += 1;
+        if marked && is_gone(root, &relative_path) {
+            let copy = identical_copy(pool, &id).await?;
+            removals.push((id, copy));
         }
     }
+    let mut tx = pool.begin().await?;
+    for (id, copy) in &removals {
+        if let Some(copy) = copy {
+            hand_over(&mut tx, id, copy).await?;
+        }
+        sqlx::query("DELETE FROM models WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
-    Ok(removed)
+    Ok(removals.len())
 }
 
 #[cfg(test)]
@@ -1488,6 +1514,68 @@ mod tests {
                 row("c.obj", "c.obj", false),
             ]
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_model_in_a_nas_recycle_bin_counts_as_deleted() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+        std::fs::create_dir(root.join("#recycle")).unwrap();
+        // Earlier versions indexed files in there and let tags follow them in.
+        rename(&root, "a.obj", "#recycle/a.obj");
+        sqlx::query(
+            "UPDATE models SET relative_path = '#recycle/a.obj' WHERE relative_path = 'a.obj'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // This one is deleted now.
+        rename(&root, "b.obj", "#recycle/b.obj");
+
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!((r.total_seen, r.moved, r.missing), (1, 0, 2));
+
+        // Restoring a file from the bin brings its tags back.
+        rename(&root, "#recycle/a.obj", "a.obj");
+        rename(&root, "#recycle/b.obj", "b.obj");
+        let r = scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        assert_eq!((r.total_seen, r.added, r.missing), (3, 0, 0));
+        assert_eq!(
+            tagged(&pool).await,
+            [
+                row("a.obj", "a.obj", false),
+                row("b.obj", "b.obj", false),
+                row("c.obj", "c.obj", false),
+            ]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn tags_go_to_a_copy_on_a_drive_that_is_away_rather_than_nowhere() {
+        let (pool, root, thumbs, lib_id) = tagged_trio().await;
+        let other = root.with_extension("usb");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::copy(root.join("a.obj"), other.join("a.obj")).unwrap();
+        sqlx::query("INSERT INTO libraries (id, name, root_path) VALUES ('usb', 'USB', ?)")
+            .bind(other.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .unwrap();
+        scan_library(&pool, "usb", &thumbs, |_| {}).await.unwrap();
+        std::fs::remove_file(root.join("a.obj")).unwrap();
+        scan_library(&pool, &lib_id, &thumbs, |_| {}).await.unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+
+        assert_eq!(remove_missing(&pool, &lib_id).await.unwrap(), 1);
+        let library: String = sqlx::query_scalar(
+            "SELECT library_id FROM models WHERE id = \
+             (SELECT model_id FROM model_tags WHERE tag_id = 'a.obj')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(library, "usb");
         std::fs::remove_dir_all(&root).ok();
     }
 

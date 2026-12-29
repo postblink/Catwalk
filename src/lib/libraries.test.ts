@@ -13,7 +13,7 @@ describe("loadLibraries", () => {
   beforeEach(() => invokeMock.mockReset());
 
   it("returns the libraries the backend lists", async () => {
-    const lib = { id: "a", name: "Models", root_path: "/m", created_at: "now", root_exists: true };
+    const lib = { id: "a", name: "Models", root_path: "/m", created_at: "now", root_exists: true, root_silent: false };
     invokeMock.mockResolvedValueOnce(null).mockResolvedValueOnce([lib]);
     expect(await loadLibraries()).toEqual({ libraries: [lib], error: null, problem: null });
     expect(invokeMock).toHaveBeenCalledWith("list_libraries");

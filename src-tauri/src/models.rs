@@ -1,3 +1,4 @@
+use crate::disk;
 use crate::error::AppResult;
 use crate::scanner::{self, ScanProgress, ScanResult};
 use crate::AppState;
@@ -174,18 +175,22 @@ pub(crate) async fn model_file(
     .await?
     .ok_or(crate::error::AppError::NotFound)?;
 
-    let root = std::path::Path::new(&root);
-    // Rebuilt piece by piece so Windows gets its own separators throughout.
-    let file: std::path::PathBuf = root.join(&relative_path).components().collect();
-    let not_found = |_| crate::error::AppError::NotFound;
-    let real_root = root.canonicalize().map_err(not_found)?;
-    let real_file = file.canonicalize().map_err(not_found)?;
-    if !real_file.starts_with(&real_root) {
-        return Err(crate::error::AppError::InvalidInput(
-            "Resolved path escapes the library root".into(),
-        ));
-    }
-    Ok(file)
+    let root = std::path::PathBuf::from(root);
+    disk::require(&root).await?;
+    disk::in_background(move || {
+        // Rebuilt piece by piece so Windows gets its own separators throughout.
+        let file: std::path::PathBuf = root.join(&relative_path).components().collect();
+        let not_found = |_| crate::error::AppError::NotFound;
+        let real_root = root.canonicalize().map_err(not_found)?;
+        let real_file = file.canonicalize().map_err(not_found)?;
+        if !real_file.starts_with(&real_root) {
+            return Err(crate::error::AppError::InvalidInput(
+                "Resolved path escapes the library root".into(),
+            ));
+        }
+        Ok(file)
+    })
+    .await
 }
 
 /// Read a model file's raw bytes for the frontend 3D loader.
@@ -197,17 +202,20 @@ pub async fn read_model_file(
     let pool = state.db.lock().await.pool.clone();
     let file = model_file(&pool, &model_id).await?;
 
-    let meta = std::fs::metadata(&file)?;
-    if meta.len() > MAX_VIEWER_BYTES {
-        return Err(crate::error::AppError::InvalidInput(format!(
-            "File too large to preview ({} MiB)",
-            meta.len() / (1024 * 1024)
-        )));
-    }
-
+    let bytes = disk::in_background(move || {
+        let meta = std::fs::metadata(&file)?;
+        if meta.len() > MAX_VIEWER_BYTES {
+            return Err(crate::error::AppError::InvalidInput(format!(
+                "File too large to preview ({} MiB)",
+                meta.len() / (1024 * 1024)
+            )));
+        }
+        Ok(std::fs::read(&file)?)
+    })
+    .await?;
     // Return raw bytes (ArrayBuffer on the JS side) rather than a JSON number[],
     // which would inflate the payload ~4x and cost a parse on a multi-MB mesh.
-    Ok(tauri::ipc::Response::new(std::fs::read(&file)?))
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Trigger a scan of a library. Progress is streamed to the frontend via the
@@ -225,8 +233,11 @@ pub async fn scan_library(
     };
 
     let thumb_dir = state.thumb_dir.clone();
-    scanner::scan_library(&pool, &library_id, &thumb_dir, move |p: ScanProgress| {
-        let _ = app.emit("scan:progress", &p);
+    disk::in_background_async(move || async move {
+        scanner::scan_library(&pool, &library_id, &thumb_dir, move |p: ScanProgress| {
+            let _ = app.emit("scan:progress", &p);
+        })
+        .await
     })
     .await
 }
@@ -261,7 +272,10 @@ pub async fn remove_missing_models(
     library_id: String,
 ) -> AppResult<usize> {
     let pool = state.db.lock().await.pool.clone();
-    scanner::remove_missing(&pool, &library_id).await
+    disk::in_background_async(
+        move || async move { scanner::remove_missing(&pool, &library_id).await },
+    )
+    .await
 }
 
 /// Read a cached thumbnail's PNG bytes for a model. Returns `NotFound` if the

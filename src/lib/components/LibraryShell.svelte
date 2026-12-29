@@ -393,6 +393,20 @@
     }
   }
 
+  // A NAS can take a while to wake up, so keep asking until it answers. Each
+  // answer replaces the list, which starts the next wait.
+  $effect(() => {
+    if (!libraries.some((l) => l.root_silent)) return;
+    const timer = setTimeout(async () => {
+      const id = openId;
+      const wasSilent = active?.root_silent;
+      await reloadLibraries();
+      // Pictures that couldn't be made while it was away can be now.
+      if (id && id === openId && wasSilent && active?.root_exists) loadModels(id);
+    }, 4000);
+    return () => clearTimeout(timer);
+  });
+
   // Open a library and index it straight away.
   async function openAndScan(id: string) {
     activeId = id;
@@ -804,7 +818,19 @@
          drive fails EVERY model read, because the root is canonicalized before
          anything else. Say so once, here, instead of letting each click return
          an unexplained "not found". -->
-    {#if active && active.root_exists === false}
+    {#if active?.root_silent}
+      <div class="flex items-start gap-3 border-b border-warning/30 bg-warning/10 px-6 py-3 text-sm" role="status">
+        <AlertTriangle size={16} class="mt-0.5 shrink-0 text-warning" />
+        <div>
+          <p class="font-medium text-fg">This library's folder isn't answering.</p>
+          <p class="mt-1 text-muted">
+            <code class="rounded bg-surface-overlay px-1 py-0.5 text-xs">{active.root_path}</code>
+            may be on a NAS or network drive that's asleep, switched off or disconnected. You can still
+            browse, search and tag. Catwalk keeps checking, and carries on when it's back.
+          </p>
+        </div>
+      </div>
+    {:else if active && active.root_exists === false}
       <div
         class="flex items-start gap-3 border-b border-amber-500/30 bg-amber-500/10 px-6 py-3"
         role="status"
