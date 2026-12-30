@@ -29,6 +29,8 @@ export const updater = $state({
   error: "",
   /** False for installs that can't replace themselves (.deb/.rpm, dev builds). */
   canInstall: false,
+  /** The Microsoft Store updates this copy, so Catwalk leaves updates alone. */
+  fromStore: false,
   autoCheck: readAutoCheck(),
 });
 
@@ -90,9 +92,10 @@ export async function checkForUpdate({ manual = false } = {}) {
 }
 
 /** Run the background check once at startup, if the user hasn't turned it off. */
-export function checkOnLaunch() {
-  if (import.meta.env.DEV || !updater.autoCheck) return;
-  void checkForUpdate();
+export async function checkOnLaunch() {
+  updater.fromStore = await invoke<boolean>("is_store_app").catch(() => false);
+  if (import.meta.env.DEV || updater.fromStore || !updater.autoCheck) return;
+  await checkForUpdate();
 }
 
 export async function installUpdate() {

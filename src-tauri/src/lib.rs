@@ -11,6 +11,7 @@ mod parsers;
 mod scanner;
 mod slicers;
 mod startup;
+mod store;
 mod tagging;
 mod tags;
 mod vocab;
@@ -61,12 +62,17 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir().expect("app data dir resolvable");
-            startup::init_state(app, &app_data_dir);
+            let data_dir = store::data_dir(
+                app.path().app_data_dir().expect("app data dir resolvable"),
+                dirs::home_dir().as_deref(),
+                store::is_store_app(),
+            );
+            startup::init_state(app, &data_dir);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             can_self_update,
+            store::is_store_app,
             startup::startup_problem,
             startup::retry_startup,
             startup::restore_database_copy,

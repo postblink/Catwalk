@@ -652,14 +652,16 @@
       <button class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg" onclick={() => (showBackup = true)}>
         <DatabaseBackup size={14} /> Backup & Restore
       </button>
-      <button
-        class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg disabled:opacity-50"
-        onclick={() => void checkForUpdate({ manual: true })}
-        disabled={updater.phase === "checking" || updater.phase === "downloading"}
-        title="Asks GitHub whether a newer Catwalk release exists"
-      >
-        <CircleArrowUp size={14} /> Check for updates
-      </button>
+      {#if !updater.fromStore}
+        <button
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg disabled:opacity-50"
+          onclick={() => void checkForUpdate({ manual: true })}
+          disabled={updater.phase === "checking" || updater.phase === "downloading"}
+          title="Asks GitHub whether a newer Catwalk release exists"
+        >
+          <CircleArrowUp size={14} /> Check for updates
+        </button>
+      {/if}
       <!-- Catwalk is free and AGPL; this is a tip jar, never a gate. Uses the
            opener plugin rather than an <a target="_blank"> — in a Tauri webview a
            plain anchor can navigate the app window away from itself. -->
