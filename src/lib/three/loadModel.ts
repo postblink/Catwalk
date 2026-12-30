@@ -64,11 +64,15 @@ export function finalizeObject(parsed: THREE.Object3D, ext: string): LoadedModel
 
   const box = new THREE.Box3().setFromObject(pivot);
   const sphere = box.getBoundingSphere(new THREE.Sphere());
+  if (!Number.isFinite(sphere.radius) || sphere.radius <= 0) {
+    disposeObject(pivot);
+    throw new Error("No viewable geometry. Check that the file contains a model.");
+  }
   // Shift so the bounding sphere center sits at the origin.
   pivot.position.sub(sphere.center);
   pivot.updateMatrixWorld(true);
 
-  return { object: pivot, radius: sphere.radius || 1 };
+  return { object: pivot, radius: sphere.radius };
 }
 
 /**
@@ -79,7 +83,12 @@ export function finalizeObject(parsed: THREE.Object3D, ext: string): LoadedModel
 export function parseModel(buffer: ArrayBuffer, ext: string): LoadedModel {
   let parsed: THREE.Object3D;
   if (ext === "stl") {
-    const geo = new STLLoader().parse(buffer);
+    let geo: THREE.BufferGeometry;
+    try {
+      geo = new STLLoader().parse(buffer);
+    } catch (cause) {
+      throw new Error("Unable to preview this STL. The file may be incomplete or damaged.", { cause });
+    }
     geo.computeVertexNormals();
     parsed = new THREE.Mesh(geo, makeMaterial());
   } else if (ext === "obj") {
