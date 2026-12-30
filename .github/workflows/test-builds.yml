@@ -47,9 +47,13 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # Update files need the signing key, which test builds don't get.
+      # Each run gets its own number, like 0.2.0-4, so builds can be told apart.
+      # That also counts as older than 0.2.0, so testers are offered the release.
       - name: Build
         shell: bash
-        run: pnpm tauri build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}' -- --locked
+        run: |
+          version="$(node -p "require('./src-tauri/tauri.conf.json').version")-$GITHUB_RUN_NUMBER"
+          pnpm tauri build --ci --config "{\"version\":\"$version\",\"bundle\":{\"createUpdaterArtifacts\":false}}" -- --locked
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
