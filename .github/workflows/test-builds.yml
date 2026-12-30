@@ -51,9 +51,28 @@ jobs:
       # That also counts as older than 0.2.0, so testers are offered the release.
       - name: Build
         shell: bash
+        env:
+          # Must match the certificate, so a wrong kind is caught here.
+          APPLE_SIGNING_IDENTITY: Developer ID Application
+          APPLE_CERTIFICATE: ${{ matrix.name == 'macos' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.name == 'macos' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_ISSUER: ${{ matrix.name == 'macos' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ matrix.name == 'macos' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_P8: ${{ matrix.name == 'macos' && secrets.APPLE_API_KEY_P8 || '' }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/notary.p8
         run: |
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            (umask 077; printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH")
+          else
+            # Tauri takes an empty certificate for a real one and fails.
+            unset APPLE_SIGNING_IDENTITY APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD \
+              APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8 APPLE_API_KEY_PATH
+          fi
           version="$(node -p "require('./src-tauri/tauri.conf.json').version")-$GITHUB_RUN_NUMBER"
           pnpm tauri build --ci --config "{\"version\":\"$version\",\"bundle\":{\"createUpdaterArtifacts\":false}}" -- --locked
+          if [ -n "${APPLE_CERTIFICATE:-}" ]; then
+            scripts/finish-mac.sh src-tauri/target/release/bundle/dmg/*.dmg
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
