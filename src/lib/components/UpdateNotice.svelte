@@ -76,8 +76,7 @@
     {:else if updater.phase === "downloading"}
       <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-surface">
         <div
-          class="h-full bg-primary transition-[width]"
-          class:animate-pulse={percent === null}
+          class={["h-full bg-primary transition-[width]", { "animate-pulse": percent === null }]}
           style:width={percent === null ? "100%" : `${percent}%`}
         ></div>
       </div>

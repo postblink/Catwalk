@@ -652,7 +652,7 @@
       <button class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg" onclick={() => (showBackup = true)}>
         <DatabaseBackup size={14} /> Backup & Restore
       </button>
-      {#if !updater.fromStore}
+      {#if updater.fromStore === false}
         <button
           class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg disabled:opacity-50"
           onclick={() => void checkForUpdate({ manual: true })}

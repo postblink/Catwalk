@@ -38,7 +38,7 @@ pub struct AppState {
 /// instead of being offered an install that would fail.
 #[tauri::command]
 fn can_self_update() -> bool {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || store::is_store_app() {
         return false;
     }
     if cfg!(target_os = "linux") {
@@ -55,12 +55,15 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if !store::is_store_app() {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let data_dir = store::data_dir(
                 app.path().app_data_dir().expect("app data dir resolvable"),

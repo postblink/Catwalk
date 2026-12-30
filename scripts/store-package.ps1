@@ -28,6 +28,7 @@ $staging = Join-Path ([IO.Path]::GetTempPath()) "catwalk-store-$PID"
 New-Item -ItemType Directory "$staging/Assets" | Out-Null
 try {
   Copy-Item $Exe "$staging/catwalk.exe"
+  Copy-Item "$PSScriptRoot/../LICENSE" "$staging/LICENSE.txt"
   foreach ($logo in 'StoreLogo', 'Square44x44Logo', 'Square150x150Logo') {
     Copy-Item "$source/icons/$logo.png" "$staging/Assets"
   }

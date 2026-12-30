@@ -7,3 +7,6 @@ onlyBuiltDependencies:
   - esbuild
 allowBuilds:
   esbuild: true
+overrides:
+  cross-env>cross-spawn: 7.1.1
+  "@tailwindcss/node>source-map-js": 1.2.2

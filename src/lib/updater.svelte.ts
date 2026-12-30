@@ -29,8 +29,8 @@ export const updater = $state({
   error: "",
   /** False for installs that can't replace themselves (.deb/.rpm, dev builds). */
   canInstall: false,
-  /** The Microsoft Store updates this copy, so Catwalk leaves updates alone. */
-  fromStore: false,
+  /** Keep direct updates disabled until Windows package status is known. */
+  fromStore: null as boolean | null,
   autoCheck: readAutoCheck(),
 });
 
@@ -64,6 +64,7 @@ export function downloadFraction(downloaded: number, total: number | undefined):
  * unless it finds something; a check the user asked for reports every outcome.
  */
 export async function checkForUpdate({ manual = false } = {}) {
+  if (updater.fromStore !== false) return;
   if (updater.phase === "checking" || updater.phase === "downloading" || updater.phase === "ready") return;
   const before = updater.phase;
   if (manual) updater.phase = "checking";
@@ -93,13 +94,13 @@ export async function checkForUpdate({ manual = false } = {}) {
 
 /** Run the background check once at startup, if the user hasn't turned it off. */
 export async function checkOnLaunch() {
-  updater.fromStore = await invoke<boolean>("is_store_app").catch(() => false);
-  if (import.meta.env.DEV || updater.fromStore || !updater.autoCheck) return;
+  updater.fromStore = await invoke<boolean>("is_store_app").catch(() => null);
+  if (import.meta.env.DEV || !updater.autoCheck) return;
   await checkForUpdate();
 }
 
 export async function installUpdate() {
-  if (!pending || updater.phase !== "available") return;
+  if (updater.fromStore !== false || !pending || updater.phase !== "available") return;
   updater.phase = "downloading";
   updater.progress = null;
   updater.error = "";
