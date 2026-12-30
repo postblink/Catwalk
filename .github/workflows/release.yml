@@ -86,6 +86,21 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      # A Mac build without these would still finish, just unsigned.
+      - name: Get ready to sign the Mac build
+        if: matrix.platform == 'macos-latest'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8; do
+            [ -n "${!name}" ] || { echo "::error::The $name secret is missing."; exit 1; }
+          done
+          (umask 077; printf '%s\n' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/notary.p8")
+
       - name: Build and publish release
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # action-v0.6.2
         env:
@@ -95,20 +110,24 @@ jobs:
           # isn't signed with this key.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Only the Mac build reads these. The identity must match the
+          # certificate, so a wrong kind is caught here.
+          APPLE_SIGNING_IDENTITY: Developer ID Application
+          APPLE_CERTIFICATE: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_ISSUER: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/notary.p8
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Catwalk ${{ github.ref_name }}"
           releaseBody: |
             Download the installer for your platform from the assets below.
 
-            **These builds are unsigned.** Catwalk has no code-signing certificate
-            yet, so your OS will object the first time you open it:
-
-            - **macOS** (Apple silicon) — Gatekeeper will refuse outright. Open
-              *System Settings → Privacy & Security*, scroll down and choose
-              *Open Anyway*. You only need to do this once.
-            - **Windows** — SmartScreen shows a blue warning. Click *More info*,
-              then *Run anyway*. If Smart App Control is on, Windows 11 may block
+            - **macOS** (Apple silicon) — signed, and checked by Apple. It asks once
+              whether to open an app from the internet.
+            - **Windows** — not signed yet, so SmartScreen shows a blue warning.
+              Click *More info*, then *Run anyway*. If Smart App Control is on, Windows 11 may block
               Catwalk completely, with no way to allow just one app. Please don't
               turn it off only for Catwalk; wait for a signed version instead.
             - **Linux** — no prompt; the AppImage just needs the execute bit.
@@ -128,6 +147,21 @@ jobs:
           # once below, when all of them are done.
           includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+      # The disk image changes when Apple's approval is attached, so it replaces
+      # the one just uploaded.
+      - name: Notarize and check the disk image
+        if: matrix.platform == 'macos-latest'
+        env:
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/notary.p8
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          dmg="$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)"
+          scripts/finish-mac.sh "$dmg"
+          gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
 
   # Without latest.json on the release, installed copies never see the update.
   feed:
