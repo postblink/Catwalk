@@ -17,6 +17,8 @@
         "height": 800,
         "minWidth": 900,
         "minHeight": 600,
+        "center": true,
+        "preventOverflow": { "width": 16, "height": 40 },
         "decorations": true,
         "backgroundColor": "#282a36"
       }
