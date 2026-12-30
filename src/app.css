@@ -6,7 +6,9 @@
   --color-bg: #282a36;
   --color-current: #44475a;
   --color-fg: #f8f8f2;
-  --color-muted: #6272a4;
+  /* Lighter than Dracula's own #6272a4, which is too faint to read as text.
+     Passes 4.5:1 on every surface, including hovered rows and warnings. */
+  --color-muted: #aeb7d0;
   --color-cyan: #8be9fd;
   --color-green: #50fa7b;
   --color-orange: #ffb86c;
@@ -22,7 +24,7 @@
   --color-border: #44475a;
   --color-border-strong: #6272a4;
   --color-text: #f8f8f2;
-  --color-text-muted: #6272a4;
+  --color-text-muted: #aeb7d0;
   --color-primary: #bd93f9;
   --color-primary-fg: #282a36;
   --color-accent: #ff79c6;
