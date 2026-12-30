@@ -1,85 +1,63 @@
-# Catwalk
+![Catwalk — A local library for 3D printing](docs/brand/header.png)
 
-Organize the 3D-printing model files you already have. Catwalk indexes folders in place. It never moves, renames, or edits your files. You get a searchable, taggable library and a proper 3D viewer.
+**Find the model you meant to print.** Point Catwalk at the folders you already use. Browse by picture, search by name, and turn a model around without opening your slicer. Your files stay where they are. Catwalk never moves, renames, or edits them.
 
-Built with Tauri 2, SvelteKit, Svelte 5, Threlte, and Rust.
+[Download Catwalk](https://github.com/postblink/Catwalk/releases/latest) · [Installation](docs/INSTALL.md) · [User guide](docs/GUIDE.md) · [Report a problem](https://github.com/postblink/Catwalk/issues/new)
 
-![Catwalk — the library grid, with tags and smart collections in the sidebar](docs/screenshot.jpg)
+Free and open source for **Windows, macOS and Linux**. No account or subscription.
 
-> **Status:** First public release. Scan, browse, preview, tag, and search work end to end. Unsigned builds for macOS, Linux, and Windows are on the [releases page](../../releases). macOS Gatekeeper and Windows SmartScreen will warn you on first launch because the builds are unsigned. The release notes explain how to proceed. This is early software. Bug reports are wanted.
+> **Which version am I looking at?** The [first public preview, v0.1.0](https://github.com/postblink/Catwalk/releases/tag/v0.1.0), includes the library, search, tags, collections and 3D viewer. Its installers are unsigned. The screenshots below show the upcoming **0.2.0** on Windows. The Microsoft Store edition isn't available yet.
 
-## Why
+![The Studio library with colorful 3MF previews, a print next tag and a saved search for vases](docs/screenshot.jpg)
 
-Model files end up across drives, download folders, and slicer exports. Seeing what is in them usually means opening files one at a time. Catwalk reads the folders where they already live, renders the models, and lets you tag and filter the collection until you can find things again.
+## Start with one folder
 
-## What it does
+1. Choose **Use an existing folder** and pick a folder of models. On v0.1.0, check that your files are visible, then click **Scan now**. [Don't scan an empty network mount](docs/GUIDE.md#use-a-nas-or-external-drive) on that version: you can lose tags.
+2. Open a model and give it a tag like `print next`. Use that tag in the sidebar to get back to your shortlist.
+3. Search for something you collect, like `vase`, and save the search. Unlike a tag, a saved search picks up new matches when you scan again.
 
-- **3D viewer.** STL, OBJ, and 3MF render in an interactive viewer — orbit, pan, zoom, wireframe toggle, fullscreen popout. 3MF multicolor (painted faces, color groups, base materials) shows up the way your slicer painted it.
-- **Responsive library.** Parsing runs in a Web Worker, decoded geometry is cached to disk, and the library warms in the background after a scan. Models open quickly, including models you have not opened before.
-- **Straight to your slicer.** Open a model in Bambu Studio, OrcaSlicer, PrusaSlicer, Cura and others, or show it in its folder. Your slicer gets the original file, not a copy, and you can choose any app that isn't found by itself.
-- **Smart organization.** Your own tags, plus suggestions from slicer metadata and filenames that stay separate until you accept them. Search, sort and filter the grid, save filters as smart collections, bulk-tag with multi-select.
-- **Backup and restore.** Export the index, tags, metadata, and saved collections to a versioned JSON file, then restore it into an empty Catwalk database. Model files and preview caches are not included; library folders need to remain at their saved paths. Backup files can contain private paths and notes.
-- **Updates on your terms.** Catwalk checks GitHub Releases for a newer version at startup and offers it; nothing installs without a click, updates are signature-checked, and the startup check can be switched off. The check is the only network request Catwalk makes on its own. `.deb` and `.rpm` installs are pointed at the release page instead.
-- **Slicer-aware.** 3MF projects from Bambu Studio, OrcaSlicer, PrusaSlicer, and Cura contribute their embedded preview, print time, layer height, and nozzle settings.
-- **Non-destructive.** Catwalk indexes your folders. It never moves, renames, or modifies your files.
-- **Cross-platform.** macOS, Linux, and Windows. No Electron.
+## Check the model before you slice
 
-![The viewer open on a painted 3MF, with format, dimensions, triangle count and hashes alongside](docs/viewer.jpg)
+Is that the tall vase or the short one? Select it to see dimensions and triangle count. Choose **Expand** to orbit, zoom or inspect the wireframe.
 
-## Formats
+![Aurora vase in the detail pane with dimensions, triangle count and the option to open it in Bambu Studio](docs/viewer.jpg)
 
-| Format | Indexed | Metadata | Thumbnail | 3D preview |
-| --- | --- | --- | --- | --- |
-| STL | yes | — | rendered | yes |
-| OBJ | yes | — | rendered | yes |
-| 3MF | yes | Bambu / Orca / Prusa / Cura | embedded | yes (multicolor) |
-| G-code | yes | planned | planned | planned |
-| STEP / STP | planned | — | — | planned |
+| Files | What you can see |
+| --- | --- |
+| STL and OBJ | Rendered thumbnails and an interactive mesh |
+| 3MF | An embedded preview when present, an interactive model and supported colors. Slicer projects can also include print time, layer height and nozzle information. |
+| G-code | A searchable file entry, without a toolpath viewer |
 
-## Installing
+![Expanded view of the fluted Aurora vase with teal, coral and cream bands](docs/expanded.jpg)
 
-Get the installer for your platform from the [releases page](../../releases). Builds are **unsigned**, so your OS will warn you the first time you launch Catwalk. That is expected. Follow the steps below:
+The picture in the grid can come from your slicer. The 3D view comes from the geometry in the file. They can differ, especially on painted or multi-plate projects. Check plate layout, filament assignments and scale in your slicer before printing.
 
-**macOS** — Catwalk supports Macs with Apple silicon. Open the `aarch64` `.dmg` and drag Catwalk to Applications. macOS blocks the first launch: open **System Settings → Privacy & Security**, scroll down and choose **Open Anyway**. If it still refuses, clear the quarantine flag:
+## Coming in 0.2.0
 
-```sh
-xattr -dr com.apple.quarantine /Applications/Catwalk.app
-```
+- **Go straight to the slicer.** Open the original file in Bambu Studio, OrcaSlicer, PrusaSlicer or Cura, choose another app, or show it in its folder. If you save changes in the slicer, you're working on the original.
+- **Sort and tag a batch.** Sort by name, date modified, size or type. Review suggested tags separately and accept only the ones you want.
+- **Keep your organization.** If a drive goes offline, Catwalk keeps the index. You can point a library at a new location if its folder moves.
+- **Back up the catalog.** Export tags, notes, indexed metadata and collections to JSON. Restore into an empty database, then scan again to rebuild previews. **Back up the model files separately.** The JSON includes paths and may contain private notes.
+- **Choose when to update.** Direct builds can check GitHub at startup. You decide whether to install. Debian and RPM packages link to the release page, and the Store handles its own updates.
 
-**Windows** — run the `.exe` (or `.msi`).
+[Read the guide](docs/GUIDE.md) · [Privacy](PRIVACY.md)
 
-> [!IMPORTANT]
-> The Windows installers aren't signed yet, so Windows can't confirm who made them. Signing is planned.
->
-> - If you see "Windows protected your PC", click **More info → Run anyway**.
-> - If **Smart App Control** is on, Windows 11 may block Catwalk completely, with no way to allow just one app. Please don't turn it off only for Catwalk. Wait for a signed version instead.
-> - Only download Catwalk from the [releases page](../../releases). To check a download, run `Get-FileHash .\<installer file>` in PowerShell and compare the result with the SHA-256 shown beside the file there.
+## Help improve Catwalk
 
-**Linux** — use the package for your distro:
+If a model looks wrong, [open an issue](https://github.com/postblink/Catwalk/issues/new) with your Catwalk version, operating system, file format and the slicer that saved it. A cropped screenshot or a small example you can share helps. Please leave private paths, customer files and library backups out of public reports.
 
-```sh
-chmod +x Catwalk_*.AppImage && ./Catwalk_*.AppImage   # AppImage (any distro)
-sudo apt install ./Catwalk_*.deb                       # Debian / Ubuntu
-sudo dnf install ./Catwalk-*.rpm                        # Fedora / RHEL
-```
+If Catwalk saves you time, you can [support development on Ko-fi](https://ko-fi.com/postblink). Donations are optional and don't unlock features.
 
-## Feedback
-
-This is early software. If something breaks or feels wrong, [open an issue](../../issues) with your OS and what you were doing.
+<details>
+<summary>Build Catwalk from source</summary>
 
 ## Development
 
-Prerequisites: Rust (stable), Node.js 20+, pnpm.
+Prerequisites: Rust (stable), Node.js 24, pnpm 11 and the [Tauri prerequisites for your platform](https://v2.tauri.app/start/prerequisites/).
 
 ```sh
-pnpm install
+pnpm install --frozen-lockfile
 pnpm tauri dev
-```
-
-On Debian or Ubuntu, Tauri also needs the WebKitGTK headers:
-
-```sh
-sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 ```
 
 Common scripts:
@@ -104,6 +82,8 @@ Pull requests run the same checks in CI (`.github/workflows/ci.yml`), with the R
 > On Linux, the `tauri` script sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` and
 > `WEBKIT_DISABLE_COMPOSITING_MODE=1` to work around a WebKitGTK + GBM
 > rendering crash seen on many distros. These are no-ops on macOS and Windows.
+
+</details>
 
 ## License
 
