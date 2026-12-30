@@ -76,7 +76,8 @@ jobs:
 
       - name: Pack and try the Microsoft Store version
         if: matrix.name == 'windows'
-        shell: pwsh
+        # The older PowerShell, because its commands for Store packages work directly.
+        shell: powershell
         run: scripts/store-package.ps1 -Exe src-tauri/target/release/catwalk.exe -Out Catwalk.msix -Test
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

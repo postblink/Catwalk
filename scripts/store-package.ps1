@@ -53,15 +53,15 @@ $certificate = New-SelfSignedCertificate -Type Custom -Subject $identity.publish
   -CertStoreLocation Cert:\CurrentUser\My -FriendlyName 'Catwalk Store test' `
   -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
 $file = Join-Path ([IO.Path]::GetTempPath()) 'catwalk-store-test.cer'
-Export-Certificate $certificate -FilePath $file | Out-Null
-Import-Certificate $file -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+Export-Certificate -Cert $certificate -FilePath $file | Out-Null
+Import-Certificate -FilePath $file -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
 & "$($kit.DirectoryName)/signtool.exe" sign /fd SHA256 /sha1 $certificate.Thumbprint $signed
 if ($LASTEXITCODE) { throw 'signtool failed.' }
 
 $data = Join-Path $env:USERPROFILE '.catwalk/catwalk.db'
 if (Test-Path $data) { throw "$data is already there, so this check would prove nothing." }
-Add-AppxPackage $signed
-$package = Get-AppxPackage $identity.name
+Add-AppxPackage -Path $signed
+$package = Get-AppxPackage -Name $identity.name
 Start-Process "shell:AppsFolder\$($package.PackageFamilyName)!Catwalk"
 for ($i = 0; $i -lt 60 -and -not (Test-Path $data); $i++) { Start-Sleep 1 }
 if (-not (Test-Path $data)) { throw 'Catwalk started from the package but made no library in the home folder.' }
@@ -70,6 +70,6 @@ $running = Get-Process catwalk -ErrorAction SilentlyContinue
 if (-not $running) { throw 'Catwalk closed again right after starting.' }
 $running | Stop-Process -Force
 Start-Sleep 2
-Remove-AppxPackage $package.PackageFullName
+Remove-AppxPackage -Package $package.PackageFullName
 if (-not (Test-Path $data)) { throw 'Uninstalling deleted the library.' }
 Write-Host "Installed, started and uninstalled $($package.PackageFullName). The library is still there."
