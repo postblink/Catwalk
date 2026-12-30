@@ -5,7 +5,27 @@ vi.mock("@tauri-apps/api/app", () => ({ getVersion: vi.fn() }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 
-import { downloadFraction } from "./updater.svelte";
+import { invoke } from "@tauri-apps/api/core";
+import { check } from "@tauri-apps/plugin-updater";
+import { checkForUpdate, checkOnLaunch, downloadFraction, updater } from "./updater.svelte";
+
+it("only checks GitHub after confirming a direct install", async () => {
+  await checkForUpdate({ manual: true });
+  expect(check).not.toHaveBeenCalled();
+  vi.mocked(invoke).mockRejectedValueOnce(new Error("package status unavailable"));
+  await checkOnLaunch();
+  await checkForUpdate({ manual: true });
+  expect(check).not.toHaveBeenCalled();
+  vi.mocked(invoke).mockResolvedValueOnce(true);
+  await checkOnLaunch();
+  await checkForUpdate({ manual: true });
+  expect(check).not.toHaveBeenCalled();
+  vi.mocked(invoke).mockResolvedValueOnce(false);
+  await checkOnLaunch();
+  await checkForUpdate({ manual: true });
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(updater.fromStore).toBe(false);
+});
 
 describe("downloadFraction", () => {
   it("is null when the server doesn't report a size", () => {

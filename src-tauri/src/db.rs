@@ -1,5 +1,5 @@
 use crate::error::AppResult;
-use sqlx::migrate::Migration;
+use sha2::{Digest, Sha384};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use std::path::Path;
@@ -63,17 +63,12 @@ pub async fn close(pool: &SqlitePool) {
 /// pinned to one style.
 async fn accept_other_line_endings(pool: &SqlitePool) {
     for ours in MIGRATOR.iter() {
-        let lf = ours.sql.replace("\r\n", "\n");
+        let lf = ours.sql.as_str().replace("\r\n", "\n");
         let crlf = lf.replace('\n', "\r\n");
         for sql in [lf, crlf] {
-            let theirs = Migration::new(
-                ours.version,
-                ours.description.clone(),
-                ours.migration_type,
-                sql.into(),
-                ours.no_tx,
-            );
-            if theirs.checksum == ours.checksum {
+            // SQLx hashes the exact migration bytes, including line endings.
+            let theirs = Sha384::digest(sql);
+            if theirs.as_slice() == ours.checksum.as_ref() {
                 continue;
             }
             // Fails on a brand new database, which has nothing recorded yet.
@@ -82,7 +77,7 @@ async fn accept_other_line_endings(pool: &SqlitePool) {
             )
             .bind(ours.checksum.to_vec())
             .bind(ours.version)
-            .bind(theirs.checksum.to_vec())
+            .bind(theirs.to_vec())
             .execute(pool)
             .await
             .ok();
@@ -224,20 +219,13 @@ mod tests {
 
         // Record the checksum a build with the other line endings would have.
         let first = MIGRATOR.iter().next().unwrap();
-        let other = if first.sql.contains("\r\n") {
-            first.sql.replace("\r\n", "\n")
+        let other = if first.sql.as_str().contains("\r\n") {
+            first.sql.as_str().replace("\r\n", "\n")
         } else {
-            first.sql.replace('\n', "\r\n")
+            first.sql.as_str().replace('\n', "\r\n")
         };
-        let checksum = Migration::new(
-            first.version,
-            first.description.clone(),
-            first.migration_type,
-            other.into(),
-            first.no_tx,
-        )
-        .checksum;
-        assert_ne!(checksum, first.checksum);
+        let checksum = Sha384::digest(other);
+        assert_ne!(checksum.as_slice(), first.checksum.as_ref());
         let record = |checksum: Vec<u8>| {
             sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1").bind(checksum)
         };

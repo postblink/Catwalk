@@ -101,7 +101,7 @@ async function blobToBytes(blob: Blob): Promise<number[]> {
  * caller owns (and must revoke), or `null` if the model is too large or not a
  * renderable mesh. Persistence failures are swallowed — the URL is still shown.
  */
-export function generateThumbnail(model: ModelRow): Promise<string | null> {
+export function generateThumbnail(model: ModelRow, cancelled: () => boolean = () => false): Promise<string | null> {
   if (model.extension !== "stl" && model.extension !== "obj") {
     return Promise.resolve(null);
   }
@@ -110,11 +110,13 @@ export function generateThumbnail(model: ModelRow): Promise<string | null> {
   }
 
   return enqueue(async () => {
+    if (cancelled()) return null;
     let object: THREE.Object3D | null = null;
     try {
       const buffer = await invoke<ArrayBuffer>("read_model_file", {
         modelId: model.id,
       });
+      if (cancelled()) return null;
       const loaded = parseModel(buffer, model.extension);
       object = loaded.object;
       const blob = await renderToBlob(object, loaded.radius);
