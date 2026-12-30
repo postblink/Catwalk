@@ -21,7 +21,7 @@
 //  3. Declared sizes can lie. fflate inflates each entry into a buffer of
 //     exactly its declared size and never grows it, so an entry that claims to
 //     be small but expands further is cut off at the size that was just
-//     checked. The result is re-checked here so a change in that behaviour
+//     checked. The result is re-checked here so a change in that behavior
 //     fails loudly instead of quietly lifting the bound.
 //
 // The per-kind caps match the ones the Rust indexer uses for the same entries

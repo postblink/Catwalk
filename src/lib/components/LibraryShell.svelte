@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { getVersion } from "@tauri-apps/api/app";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { Library, DatabaseBackup, CircleArrowUp, ArrowDown, ArrowUp, ChevronDown, ChevronRight, RefreshCw, Box, Loader, X, Search, Bookmark, BookmarkPlus, Trash2, Tags, Heart, AlertTriangle, Plus, Settings } from "lucide-svelte";
@@ -451,7 +452,10 @@
     });
   });
 
+  let appVersion = $state("");
+
   onMount(() => {
+    getVersion().then((v) => (appVersion = v), () => {});
     loadCollections();
     if (scanOnOpen && libraries.some((l) => l.id === scanOnOpen)) void openAndScan(scanOnOpen);
 
@@ -666,6 +670,9 @@
       >
         <Heart size={14} /> Support Catwalk
       </button>
+      {#if appVersion}
+        <p class="select-text px-2 pb-1 pt-2 text-xs text-muted">Version {appVersion}</p>
+      {/if}
     </div>
   </aside>
 
