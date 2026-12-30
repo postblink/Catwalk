@@ -25,7 +25,7 @@
 
   onMount(() => {
     void refresh();
-    checkOnLaunch();
+    void checkOnLaunch();
   });
 </script>
 
