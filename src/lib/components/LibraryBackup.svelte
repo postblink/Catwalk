@@ -46,7 +46,7 @@
 </script>
 
 <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" role="presentation" onclick={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}>
-  <dialog open aria-modal="true" class="relative m-0 w-full max-w-lg rounded-xl border border-border bg-surface-raised p-6 shadow-2xl" aria-labelledby="backup-title">
+  <dialog open aria-modal="true" class="relative m-0 max-h-full w-full max-w-lg overflow-y-auto rounded-xl border border-border bg-surface-raised p-6 shadow-2xl" aria-labelledby="backup-title">
     <div class="mb-4 flex items-start justify-between gap-4">
       <div>
         <h2 id="backup-title" class="text-lg font-semibold">Library backup</h2>

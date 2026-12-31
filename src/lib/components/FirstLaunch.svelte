@@ -67,7 +67,7 @@
 </script>
 
 <div class="app-chrome flex h-full w-full items-center justify-center p-8">
-  <div class="w-full max-w-2xl rounded-xl border border-border bg-surface-raised p-8 shadow-2xl">
+  <div class="max-h-full w-full max-w-2xl overflow-y-auto rounded-xl border border-border bg-surface-raised p-8 shadow-2xl">
     <div class="mb-6 flex items-center gap-3">
       <div class="flex h-10 w-10 items-center justify-center rounded-md bg-primary text-primary-fg">
         <Sparkles size={20} />
