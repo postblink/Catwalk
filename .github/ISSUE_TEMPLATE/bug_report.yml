@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for trying the preview. A little detail goes a long way — especially your OS and the file/format involved.
+        This report is public. Remove names and paths from screenshots and logs. Don't attach databases, backups, private models or sensitive security details.
   - type: textarea
     id: what-happened
     attributes:
@@ -28,10 +28,18 @@ body:
     id: version
     attributes:
       label: Catwalk version
-      description: The preview build you're on (e.g. v0.1.0-preview.4).
-      placeholder: v0.1.0-preview.4
+      description: Use the installed version, or the installer filename if Catwalk won't open.
+      placeholder: "0.2.1"
     validations:
       required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS version and installation method
+      description: Include the version of Windows, macOS or your Linux distribution and how you installed Catwalk.
+      placeholder: "Windows 11 (EXE), macOS 15 (Apple silicon DMG), or Fedora 42 (AppImage)"
+    validations:
+      required: false
   - type: dropdown
     id: format
     attributes:
@@ -61,6 +69,6 @@ body:
     id: extra
     attributes:
       label: Anything else?
-      description: Screenshots, console output, or a sample file (if you can share one) are all helpful.
+      description: For 3MF, include your slicer and its version. For display problems, include graphics card, resolution and scaling. A cropped screenshot with sample data helps.
     validations:
       required: false
