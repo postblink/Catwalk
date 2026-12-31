@@ -134,7 +134,7 @@
     </button>
   </header>
 
-  <div class="h-72 shrink-0 border-b border-border">
+  <div class="h-72 max-h-[50%] shrink-0 border-b border-border">
     {#if previewable}
       {#key model.id}
         <ModelViewer modelId={model.id} extension={model.extension} />

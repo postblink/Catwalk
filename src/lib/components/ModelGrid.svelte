@@ -78,7 +78,7 @@
 </script>
 
 <div
-  class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3"
+  class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,180px),1fr))] gap-3"
   style:padding-top="{range.before}px"
   style:padding-bottom="{range.after}px"
   style:overflow-anchor="none"
