@@ -91,12 +91,18 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Smoke-test the Windows Tauri build launcher
+        if: matrix.name == 'Windows'
+        shell: bash
+        run: pnpm tauri build --help
+
       # tauri::generate_context! embeds frontendDist (../build) at compile
       # time, so the frontend has to be built before any cargo step.
       - name: Build frontend
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+        run: pnpm build
 
       - name: Format check
         if: matrix.name == 'Linux'

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { ModelRow } from "$lib/types";
   import { formatBytes, extColor } from "$lib/format";
+  import { gridWindow } from "$lib/gridWindow";
   import ModelThumb from "./ModelThumb.svelte";
 
   let {
@@ -42,13 +43,51 @@
       selectOne(index);
     }
   }
+
+  let columns = $state(1);
+  let pitch = $state(0);
+  let height = $state(0);
+  let top = $state(0);
+  const range = $derived(gridWindow(models.length, columns, pitch, top, height));
+  const visible = $derived(models.slice(range.start, range.end));
+
+  // Measure the real CSS grid so font scaling and the detail pane both work.
+  function trackGrid(grid: HTMLElement) {
+    const scroller = grid.parentElement!;
+    function scroll() {
+      top = scroller.scrollTop;
+    }
+    function measure() {
+      const first = grid.firstElementChild;
+      if (!first) return;
+      const style = getComputedStyle(grid);
+      columns = style.gridTemplateColumns.split(" ").length;
+      pitch = first.getBoundingClientRect().height + parseFloat(style.rowGap);
+      height = scroller.clientHeight;
+      scroll();
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    observer.observe(grid);
+    scroller.addEventListener("scroll", scroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      scroller.removeEventListener("scroll", scroll);
+    };
+  }
 </script>
 
-<div class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3">
-  {#each models as model, index (model.id)}
+<div
+  class="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-3"
+  style:padding-top="{range.before}px"
+  style:padding-bottom="{range.after}px"
+  style:overflow-anchor="none"
+  {@attach trackGrid}
+>
+  {#each visible as model, index (model.id)}
     <button
       class="group flex flex-col overflow-hidden rounded-lg border bg-surface-raised text-left transition-colors hover:border-primary {selectedIds.includes(model.id) ? 'border-primary' : 'border-border'}"
-      onclick={(e) => onCardClick(e, index)}
+      onclick={(e) => onCardClick(e, range.start + index)}
     >
       <div class="relative flex aspect-square items-center justify-center bg-surface">
         <div class="flex h-full w-full items-center justify-center {model.missing_since ? 'opacity-30' : ''}">
