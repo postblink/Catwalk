@@ -156,16 +156,9 @@ jobs:
           includeUpdaterJson: false
           args: ${{ matrix.args }}
 
-      - name: Check the packaged icon before generating the update feed
+      - name: Check the packaged icon and graphics libraries before generating the update feed
         if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          images=("$GITHUB_WORKSPACE"/src-tauri/target/release/bundle/appimage/*.AppImage)
-          test "${#images[@]}" = 1 && test -f "${images[0]}" || exit 1
-          cd "$(mktemp -d)"
-          "${images[0]}" --appimage-extract .DirIcon
-          "${images[0]}" --appimage-extract Catwalk.png
-          test "$(readlink squashfs-root/.DirIcon)" = Catwalk.png
-          test -s squashfs-root/.DirIcon
+        run: bash scripts/check-appimage.sh
 
       # The disk image changes when Apple's approval is attached, so it replaces
       # the one just uploaded.

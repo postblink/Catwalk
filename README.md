@@ -6,7 +6,7 @@
 
 Free and open source for **Windows, macOS and Linux**. No account or subscription.
 
-> **Which version am I looking at?** The [first public preview, v0.1.0](https://github.com/postblink/Catwalk/releases/tag/v0.1.0), includes the library, search, tags, collections and 3D viewer. Its installers are unsigned. The screenshots below show the upcoming **0.2.0** on Windows. The Microsoft Store edition isn't available yet.
+> **Which version am I looking at?** The [first public preview, v0.1.0](https://github.com/postblink/Catwalk/releases/tag/v0.1.0), includes the library, search, tags, collections and 3D viewer. Its installers are unsigned. The Windows screenshots below show the new interface coming in **0.2.1**. The Microsoft Store edition isn't available yet.
 
 ![The Studio library with colorful 3MF previews, a print next tag and a saved search for vases](docs/screenshot.jpg)
 
@@ -32,7 +32,7 @@ Is that the tall vase or the short one? Select it to see dimensions and triangle
 
 The picture in the grid can come from your slicer. The 3D view comes from the geometry in the file. They can differ, especially on painted or multi-plate projects. Check plate layout, filament assignments and scale in your slicer before printing.
 
-## Coming in 0.2.0
+## Coming in 0.2.1
 
 - **Go straight to the slicer.** Open the original file in Bambu Studio, OrcaSlicer, PrusaSlicer or Cura, choose another app, or show it in its folder. If you save changes in the slicer, you're working on the original.
 - **Sort and tag a batch.** Sort by name, date modified, size or type. Review suggested tags separately and accept only the ones you want.
