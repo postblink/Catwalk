@@ -40,9 +40,7 @@ function normalize3mfMeshes(root: THREE.Object3D): void {
     if (Array.isArray(mat)) return; // multi-material: assume intentional
     const isLoaderDefault =
       mat instanceof THREE.MeshPhongMaterial &&
-      !mat.map &&
-      !mat.vertexColors &&
-      mat.color.getHex() === 0xffffff;
+      mat.userData.unassigned === true;
     if (isLoaderDefault) c.material = makeMaterial();
   });
 }

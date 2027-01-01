@@ -1,5 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import type { Library, StartupProblem } from "$lib/types";
+
+/** Re-select the existing folder, not a relocation to a different folder. */
+export async function restoreLibraryAccess(
+  { id: libraryId, name, root_path: currentRoot }: Library,
+  isCurrent: () => boolean,
+  onRestored: (libraryId: string) => Promise<void>,
+) {
+  const rootPath = await open({ directory: true, multiple: false, title: `Select the existing folder for ${name}` });
+  if (typeof rootPath !== "string" || !isCurrent()) return;
+  if (rootPath !== currentRoot) return "different-folder";
+  await invoke("relocate_library", { libraryId, rootPath });
+  await onRestored(libraryId);
+}
 
 export type LibraryLoad = {
   libraries: Library[];

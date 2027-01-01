@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import type * as THREE from "three";
+import * as THREE from "three";
 import { parseModel, finalizeObject, disposeObject } from "./loadModel";
 import { assembleMeshes } from "./assembleMeshes";
 import type { Parse3mfResult } from "./parse3mfCore";
-import { readCachedDecode, saveCachedDecode, hasCachedDecode } from "./decodeCache";
+import { type DecodedPreview, readCachedDecode, saveCachedDecode, hasCachedDecode } from "./decodeCache";
 
 /**
  * Async preview loader sitting between the viewer and the parser.
@@ -26,10 +26,36 @@ export type Preview = {
   /** Parsed, centered, upright pivot object. Owned by the cache — do NOT dispose. */
   object: THREE.Object3D;
   radius: number;
+  plates?: { plateId: number; parts: THREE.Object3D[] }[];
 };
 
 /** How many parsed previews to keep resident. Each holds GPU geometry buffers. */
 const CACHE_MAX = 6;
+const GEOMETRY_BUDGET = 192 * 1024 * 1024;
+
+// A cached decode may back many mesh attributes with one ArrayBuffer.
+export function geometryBytes(root: THREE.Object3D): number {
+  const buffers = new Set<ArrayBufferLike>();
+  root.traverse(node => {
+    if (!(node instanceof THREE.Mesh)) return;
+    const geometry: THREE.BufferGeometry = node.geometry;
+    for (const attr of Object.values(geometry.attributes)) buffers.add(attr.array.buffer);
+    if (geometry.index) buffers.add(geometry.index.array.buffer);
+  });
+  let total = 0;
+  for (const buffer of buffers) total += buffer.byteLength;
+  return total;
+}
+
+// A large project may need the entire cache to itself. Never drop the newest.
+export function evictionCount(sizes: number[]): number {
+  let bytes = sizes.reduce((sum, size) => sum + size, 0);
+  let drop = 0;
+  while (sizes.length - drop > 1 && (sizes.length - drop > CACHE_MAX || bytes > GEOMETRY_BUDGET)) {
+    bytes -= sizes[drop++];
+  }
+  return drop;
+}
 
 // Insertion order doubles as LRU recency: a cache hit re-inserts to the end, so
 // the least-recently-used entry is always at the front for eviction.
@@ -47,9 +73,8 @@ function touch(id: string): Preview | undefined {
 
 function store(id: string, entry: Preview): void {
   cache.set(id, entry);
-  // Evict oldest until within budget. The freshly stored (and any visible)
-  // entry is most-recent, so eviction never targets what's on screen.
-  while (cache.size > CACHE_MAX) {
+  const count = evictionCount(Array.from(cache.values(), item => geometryBytes(item.object)));
+  for (let i = 0; i < count; i++) {
     const oldest = cache.keys().next().value as string | undefined;
     if (oldest === undefined) break;
     const evicted = cache.get(oldest);
@@ -116,21 +141,51 @@ function parseInWorker(ext: string, buffer: ArrayBuffer): Promise<Parse3mfResult
 }
 
 /** Wrap worker/cache mesh buffers in a centered, upright THREE pivot. Cheap. */
-function buildFromMeshes(meshes: Parse3mfResult["meshes"], ext: string): Preview {
-  return finalizeObject(assembleMeshes(meshes), ext);
+export function buildFromMeshes({ meshes, plateMembership }: DecodedPreview, ext: string): Preview {
+  const group = assembleMeshes(meshes);
+  const all: Preview = finalizeObject(group, ext);
+  const plates = plateMembership?.filter(p => p.meshIndices.length > 0);
+  if (plates && plates.length > 1) {
+    // finalizeObject already computed these bounds. Don't offer a plate
+    // whose camera fit would fail and dispose the shared geometry.
+    const views = plates.map(({ plateId, meshIndices }) => ({
+      plateId, parts: meshIndices.map(index => group.children[index] as THREE.Mesh),
+    })).filter(({ parts }) => {
+      const box = new THREE.Box3();
+      for (const part of parts) {
+        const bounds = part.geometry.boundingBox;
+        if (bounds) box.union(bounds);
+      }
+      const radius = box.getBoundingSphere(new THREE.Sphere()).radius;
+      return Number.isFinite(radius) && radius > 0;
+    });
+    if (views.length > 1) all.plates = views;
+  }
+  return all;
+}
+
+/** Clone scene nodes only. The cache owns the geometry, materials and full assembly. */
+export function selectPlate(all: Preview, id: number): Preview {
+  const plate = all.plates?.find(p => p.plateId === id);
+  if (!plate) return all;
+  const group = new THREE.Group();
+  for (const part of plate.parts) group.add(part.clone(false));
+  return finalizeObject(group, "3mf");
 }
 
 async function doLoad(id: string, ext: string): Promise<Preview> {
-  // L2 disk cache: a hit skips both the file read and the parse — we only do the
-  // cheap assemble/center step. (The cheap step re-runs each load rather than
-  // baking a transform into the cache, keeping the artifact format-correct.)
-  if (WORKER_EXTS.has(ext)) {
-    const cached = await readCachedDecode(id);
-    if (cached) return buildFromMeshes(cached, ext);
+  const cached = WORKER_EXTS.has(ext) ? await readCachedDecode(id) : null;
+  if (cached && (ext !== "3mf" || cached.plateMembership !== undefined)) {
+    return buildFromMeshes(cached, ext);
   }
-
-  // Raw bytes come back as an ArrayBuffer (the command returns a tauri Response).
-  const buffer = await invoke<ArrayBuffer>("read_model_file", { modelId: id });
+  // Upgrade old aggregate 3MF decodes on demand. Don't strand offline libraries.
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await invoke<ArrayBuffer>("read_model_file", { modelId: id });
+  } catch (error) {
+    if (cached) return buildFromMeshes(cached, ext);
+    throw error;
+  }
 
   if (WORKER_EXTS.has(ext)) {
     try {
@@ -138,9 +193,9 @@ async function doLoad(id: string, ext: string): Promise<Preview> {
       if (result.supported) {
         // Persist for next time (best-effort) before we hand ownership of the
         // buffers to THREE — serialization only reads them, so order is safe.
-        saveCachedDecode(id, result.meshes);
+        saveCachedDecode(id, result);
         // Worker did the heavy parse off-thread; we only wrap typed arrays.
-        return buildFromMeshes(result.meshes, ext);
+        return buildFromMeshes(result, ext);
       }
       // 3MF feature path the worker can't fast-path — fall through to the full
       // main-thread loader below, which understands it.
@@ -186,7 +241,7 @@ export async function decodeForCache(id: string, ext: string): Promise<boolean> 
   try {
     const result = await parseInWorker(ext, buffer);
     if (result.supported) {
-      saveCachedDecode(id, result.meshes);
+      saveCachedDecode(id, result);
       return true;
     }
     // Unsupported feature path (textures/implicit): leave it for the main-thread

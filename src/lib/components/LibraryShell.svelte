@@ -25,6 +25,7 @@
   import { defaultSortOrder, parseSortOrder, sortModels, type SortField, type SortOrder } from "$lib/sort";
   import { prefetchPreview } from "$lib/three/previewLoader";
   import { warmLibrary, stopWarming } from "$lib/three/warmer";
+  import { restoreLibraryAccess } from "$lib/libraries";
 
   const SUPPORT_URL = "https://ko-fi.com/postblink";
 
@@ -110,6 +111,9 @@
   let progress = $state<ScanProgress | null>(null);
   let lastResult = $state<ScanResult | null>(null);
   let actionError = $state<string | null>(null);
+  let restoringAccess = $state(false);
+  let pickedDifferentFolder = $state(false);
+  let disposed = false;
   // Counted over the whole library, so a search or tag filter can't hide it.
   let missingCount = $state(0);
   // Every single file gone almost always means a drive that isn't connected.
@@ -157,7 +161,7 @@
         tagId: null,
         query: null,
       });
-      warmLibrary(rows.map((m) => ({ id: m.id, ext: m.extension })));
+      warmLibrary(rows.map((m) => ({ id: m.id, ext: m.extension, bytes: m.size_bytes })));
     } catch (e) {
       console.error("failed to queue library for warming", e);
     }
@@ -360,7 +364,7 @@
   }
 
   async function scan() {
-    if (!active || scanning) return;
+    if (!active || scanning || restoringAccess) return;
     const id = active.id;
     scanning = true;
     lastResult = null;
@@ -394,6 +398,32 @@
     }
   }
 
+  async function restoreAccess() {
+    const library = active;
+    if (library?.root_exists !== false || !library.root_denied || library.root_silent || scanning || restoringAccess || editing) return;
+    const { id, root_path } = library;
+    const isSameRoot = () => !disposed && openId === id && active?.root_path === root_path;
+    restoringAccess = true;
+    pickedDifferentFolder = false;
+    actionError = null;
+    try {
+      const outcome = await restoreLibraryAccess(
+        library,
+        () => isSameRoot() && active?.root_exists === false && active.root_denied && !active.root_silent,
+        async (libraryId) => {
+          if (disposed) return;
+          await onLibrariesChanged();
+          if (isSameRoot()) await Promise.all([loadModels(libraryId), loadMissingCount(libraryId)]);
+        },
+      );
+      if (isSameRoot()) pickedDifferentFolder = outcome === "different-folder";
+    } catch (e) {
+      if (isSameRoot()) actionError = String(e);
+    } finally {
+      restoringAccess = false;
+    }
+  }
+
   // A NAS can take a while to wake up, so keep asking until it answers. Each
   // answer replaces the list, which starts the next wait.
   $effect(() => {
@@ -410,9 +440,10 @@
 
   // Open a library and index it straight away.
   async function openAndScan(id: string) {
+    if (!libraries.some((library) => library.id === id)) return;
     activeId = id;
     await tick(); // let the switch reset the view first
-    await scan();
+    if (!disposed && openId === id) await scan();
   }
 
   async function addLibrary() {
@@ -444,6 +475,7 @@
       searchQuery = "";
       stopWarming(); // drop the previous library's warm queue
       actionError = null;
+      pickedDifferentFolder = false;
       lastResult = null;
       missingCount = 0;
       loadModels(id);
@@ -464,6 +496,7 @@
     }).then((fn) => (unlistenProgress = fn));
 
     return () => {
+      disposed = true;
       unlistenProgress?.();
       if (searchTimer) clearTimeout(searchTimer);
       stopWarming();
@@ -500,7 +533,7 @@
     <nav class="flex-1 overflow-y-auto p-2">
       <div class="flex items-center justify-between px-2 py-1">
         <span class="text-xs uppercase tracking-wider text-muted">Libraries</span>
-        <button class="flex items-center gap-0.5 text-xs text-muted hover:text-fg disabled:opacity-50" onclick={addLibrary} disabled={scanning} title="Add a folder as a library">
+        <button class="flex items-center gap-0.5 text-xs text-muted hover:text-fg disabled:opacity-50" onclick={addLibrary} disabled={scanning || restoringAccess} title="Add a folder as a library">
           <Plus size={12} /> Add
         </button>
       </div>
@@ -513,6 +546,7 @@
           <button
             class="shrink-0 rounded p-0.5 text-muted hover:text-fg focus-visible:opacity-100 group-hover:opacity-100 {openId === lib.id ? '' : 'opacity-0'}"
             onclick={() => (editing = lib)}
+            disabled={restoringAccess}
             title="Library settings"
             aria-label="Settings for {lib.name}"
           >
@@ -661,17 +695,17 @@
         >
           <CircleArrowUp size={14} /> Check for updates
         </button>
+        <!-- Catwalk is free and AGPL; this is a tip jar, never a gate. Uses the
+             opener plugin rather than an <a target="_blank"> — in a Tauri webview a
+             plain anchor can navigate the app window away from itself. -->
+        <button
+          class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg"
+          onclick={() => void openUrl(SUPPORT_URL).catch((err) => console.error("[support] could not open browser:", err))}
+          title="Opens ko-fi.com in your browser"
+        >
+          <Heart size={14} /> Support Catwalk
+        </button>
       {/if}
-      <!-- Catwalk is free and AGPL; this is a tip jar, never a gate. Uses the
-           opener plugin rather than an <a target="_blank"> — in a Tauri webview a
-           plain anchor can navigate the app window away from itself. -->
-      <button
-        class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm text-muted hover:bg-surface-overlay hover:text-fg"
-        onclick={() => void openUrl(SUPPORT_URL).catch((err) => console.error("[support] could not open browser:", err))}
-        title="Opens ko-fi.com in your browser"
-      >
-        <Heart size={14} /> Support Catwalk
-      </button>
       {#if appVersion}
         <p class="select-text px-2 pb-1 pt-2 text-xs text-muted">Version {appVersion}</p>
       {/if}
@@ -750,7 +784,7 @@
         <button
           class="flex shrink-0 items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-fg disabled:opacity-50"
           onclick={scan}
-          disabled={scanning}
+          disabled={scanning || restoringAccess}
         >
           {#if scanning}
             <Loader size={14} class="animate-spin" /> Scanning…
@@ -823,10 +857,7 @@
       </div>
     {/if}
 
-    <!-- A library whose folder has moved, been renamed, or sits on an unplugged
-         drive fails EVERY model read, because the root is canonicalized before
-         anything else. Say so once, here, instead of letting each click return
-         an unexplained "not found". -->
+    <!-- Explain why the root is unavailable once, rather than on every file read. -->
     {#if active?.root_silent}
       <div class="flex items-start gap-3 border-b border-warning/30 bg-warning/10 px-6 py-3 text-sm" role="status">
         <AlertTriangle size={16} class="mt-0.5 shrink-0 text-warning" />
@@ -845,18 +876,39 @@
         role="status"
       >
         <AlertTriangle size={16} class="mt-0.5 shrink-0 text-amber-400" />
-        <div class="text-sm">
-          <p class="font-medium text-fg">This library's folder isn't where Catwalk left it.</p>
+        <div class="min-w-0 break-words text-sm">
+          {#if active.root_denied}
+            <p class="font-medium text-fg">Catwalk doesn't have permission to open this library's folder.</p>
+          {:else}
+            <p class="font-medium text-fg">This library's folder isn't where Catwalk left it.</p>
+          {/if}
           <p class="mt-1 text-muted">
             Expected it at
             <code class="rounded bg-surface-overlay px-1 py-0.5 text-xs">{active.root_path}</code>.
-            If it's on a drive that isn't connected, reconnect it and scan. If you moved the folder,
-            show Catwalk where it is now. Your tags are kept either way.
+            {#if active.root_denied}
+              Select that same folder to restore access. Your tags are kept.
+            {:else}
+              If it's on a drive that isn't connected, reconnect it and scan. If you moved the folder,
+              show Catwalk where it is now. Your tags are kept either way.
+            {/if}
           </p>
+          {#if active.root_denied && pickedDifferentFolder}
+            <p class="mt-1 text-fg">
+              That was a different folder. The library location hasn't changed.
+              If you moved it, use Find folder… and then Change… in Library settings.
+            </p>
+          {/if}
         </div>
-        <button class="ml-auto shrink-0 rounded-md border border-border px-2 py-1 text-xs hover:bg-surface-overlay" onclick={() => (editing = active)}>
-          Find folder…
-        </button>
+        <div class="ml-auto flex shrink-0 flex-wrap justify-end gap-2">
+          {#if active.root_denied}
+            <button class="rounded-md border border-border px-2 py-1 text-xs hover:bg-surface-overlay disabled:opacity-50" onclick={restoreAccess} disabled={scanning || restoringAccess}>
+              Restore access…
+            </button>
+          {/if}
+          <button class="rounded-md border border-border px-2 py-1 text-xs hover:bg-surface-overlay disabled:opacity-50" onclick={() => (editing = active)} disabled={restoringAccess}>
+            Find folder…
+          </button>
+        </div>
       </div>
     {/if}
 

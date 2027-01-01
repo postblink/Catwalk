@@ -21,6 +21,7 @@ pub struct Library {
     /// The folder didn't answer in time, which is what a sleeping or
     /// disconnected NAS looks like. `root_exists` is false as well.
     pub root_silent: bool,
+    pub root_denied: bool,
 }
 
 #[tauri::command]
@@ -35,8 +36,8 @@ pub async fn list_libraries(state: State<'_, AppState>) -> AppResult<Vec<Library
     // All at once, so several silent drives take no longer than one.
     let checks: Vec<_> = rows
         .iter()
-        .map(|(_, _, root_path, _)| PathBuf::from(root_path))
-        .map(|root| tokio::spawn(async move { disk::check(&root).await }))
+        .map(|(id, _, root_path, _)| (id.clone(), PathBuf::from(root_path)))
+        .map(|(id, root)| tokio::spawn(async move { disk::check_library(id, &root).await }))
         .collect();
     let mut libraries = Vec::with_capacity(rows.len());
     for ((id, name, root_path, created_at), check) in rows.into_iter().zip(checks) {
@@ -48,6 +49,7 @@ pub async fn list_libraries(state: State<'_, AppState>) -> AppResult<Vec<Library
             created_at,
             root_exists: folder == Folder::Ready,
             root_silent: folder == Folder::Silent,
+            root_denied: folder == Folder::Denied,
         });
     }
     Ok(libraries)
@@ -58,6 +60,7 @@ async fn check_root(pool: &SqlitePool, root_path: &str, own_id: Option<&str>) ->
     let path = Path::new(root_path);
     match disk::check(path).await {
         Folder::Ready => {}
+        Folder::Denied => return Err(disk::denied(path)),
         Folder::Silent => return Err(disk::silent(path)),
         Folder::Gone => {
             return Err(AppError::InvalidInput(if path.exists() {
@@ -116,14 +119,21 @@ async fn create(pool: &SqlitePool, name: &str, root_path: &str) -> AppResult<Lib
     check_root(pool, root_path, None).await?;
 
     let id = Uuid::new_v4().to_string();
-    let created_at: String = sqlx::query_scalar(
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    crate::mac_access::remember(&id, root_path).await?;
+    let created_at = sqlx::query_scalar::<_, String>(
         "INSERT INTO libraries (id, name, root_path) VALUES (?, ?, ?) RETURNING created_at",
     )
     .bind(&id)
     .bind(name)
     .bind(root_path)
     .fetch_one(pool)
-    .await?;
+    .await;
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    if created_at.is_err() {
+        crate::mac_access::forget(&id, root_path);
+    }
+    let created_at = created_at?;
 
     Ok(Library {
         id,
@@ -133,6 +143,7 @@ async fn create(pool: &SqlitePool, name: &str, root_path: &str) -> AppResult<Lib
         // Checked just above.
         root_exists: true,
         root_silent: false,
+        root_denied: false,
     })
 }
 
@@ -206,14 +217,28 @@ pub async fn relocate_library(
 
 async fn relocate(pool: &SqlitePool, id: &str, root_path: &str) -> AppResult<()> {
     check_root(pool, root_path, Some(id)).await?;
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    let previous = sqlx::query_scalar::<_, String>("SELECT root_path FROM libraries WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    crate::mac_access::remember(id, root_path).await?;
     let updated = sqlx::query(
         "UPDATE libraries SET root_path = ?, updated_at = datetime('now') WHERE id = ?",
     )
     .bind(root_path)
     .bind(id)
     .execute(pool)
-    .await?;
-    found(updated.rows_affected())
+    .await;
+    let result = updated
+        .map_err(AppError::from)
+        .and_then(|row| found(row.rows_affected()));
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    if previous != root_path {
+        crate::mac_access::forget(id, if result.is_ok() { &previous } else { root_path });
+    }
+    result
 }
 
 /// Forget a library, its index and its models' tags. Files are not touched.
@@ -225,11 +250,15 @@ pub async fn remove_library(state: State<'_, AppState>, library_id: String) -> A
 
 async fn remove(pool: &SqlitePool, id: &str) -> AppResult<()> {
     // Models, metadata and model tags go with it through ON DELETE CASCADE.
-    let removed = sqlx::query("DELETE FROM libraries WHERE id = ?")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    found(removed.rows_affected())
+    let _removed =
+        sqlx::query_scalar::<_, String>("DELETE FROM libraries WHERE id = ? RETURNING root_path")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or(AppError::NotFound)?;
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    crate::mac_access::forget(id, &_removed);
+    Ok(())
 }
 
 fn found(rows: u64) -> AppResult<()> {

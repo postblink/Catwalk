@@ -21,9 +21,12 @@ import {
 	SRGBColorSpace
 } from 'three';
 import { unzipBounded, ZipLimitError } from './boundedUnzip';
+import { parsePalette } from './filamentPalette';
+import { PLATE_CONFIG, readModelSettings, filamentLookup } from './plateMembership';
 import { decodePaintedTriangle } from './paint3mf';
 
 const COLOR_SPACE_3MF = SRGBColorSpace;
+const PRODUCTION_NS = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06';
 
 // VENDORED from three/examples/jsm/loaders/3MFLoader.js and patched to support
 // the 3MF Production Extension (multi-part .model files referenced by p:path).
@@ -114,61 +117,7 @@ class ThreeMFLoader extends Loader {
 		let documentPalette = null; // Float32Array | null
 		let documentBaseColor = [ 0.74, 0.58, 0.98 ]; // fallback Dracula purple (linear-ish)
 
-		// PATCH: parse the filament/extruder color palette from the zip's metadata.
-		function parsePalette( zip, textDecoder ) {
-
-			const colorObject = new Color();
-			const toLinearTriplets = ( hexes ) => {
-
-				const out = [];
-				for ( let i = 0; i < hexes.length; i ++ ) {
-
-					const hex = String( hexes[ i ] ).trim().substring( 0, 7 );
-					if ( hex.length < 7 ) continue;
-					colorObject.setStyle( hex, COLOR_SPACE_3MF );
-					out.push( colorObject.r, colorObject.g, colorObject.b );
-
-				}
-
-				return out.length ? new Float32Array( out ) : null;
-
-			};
-
-			// Bambu Studio / OrcaSlicer: JSON project settings with a filament_colour array.
-			if ( zip[ 'Metadata/project_settings.config' ] ) {
-
-				try {
-
-					const json = JSON.parse( textDecoder.decode( zip[ 'Metadata/project_settings.config' ] ) );
-					if ( Array.isArray( json.filament_colour ) ) return toLinearTriplets( json.filament_colour );
-
-				} catch ( e ) { /* fall through */ }
-
-			}
-
-			// PrusaSlicer: INI-style config; prefer extruder_colour (distinct per extruder),
-			// fall back to filament_colour. Values are ';'-separated and lines may be
-			// comment-prefixed ("; key = ...").
-			if ( zip[ 'Metadata/Slic3r_PE.config' ] ) {
-
-				const text = textDecoder.decode( zip[ 'Metadata/Slic3r_PE.config' ] );
-				const readKey = ( key ) => {
-
-					const m = text.match( new RegExp( '^[;\\s]*' + key + '\\s*=\\s*(.+)$', 'm' ) );
-					if ( ! m ) return null;
-					const parts = m[ 1 ].split( ';' ).map( ( s ) => s.trim() ).filter( ( s ) => s.length );
-					return parts.length ? parts : null;
-
-				};
-
-				const colours = readKey( 'extruder_colour' ) || readKey( 'filament_colour' );
-				if ( colours ) return toLinearTriplets( colours );
-
-			}
-
-			return null;
-
-		}
+		let filament;
 
 		// PATCH: normalize a p:path attribute (absolute, leading "/") to the keys used
 		// by the zip/modelParts map (no leading "/"). Falls back to the current part.
@@ -212,7 +161,18 @@ class ThreeMFLoader extends Loader {
 
 				// PATCH: inflate only the parts read below, under a size cap, so a
 				// zip bomb cannot exhaust memory.
-				zip = unzipBounded( new Uint8Array( data ), isLoadedEntry );
+				const bytes = new Uint8Array( data );
+				try {
+
+					zip = unzipBounded( bytes, name => isLoadedEntry( name ) || name === PLATE_CONFIG );
+
+				} catch ( error ) {
+
+					// The optional settings must not prevent the original aggregate preview.
+					if ( error.constructor !== ZipLimitError ) throw error;
+					zip = unzipBounded( bytes, isLoadedEntry );
+
+				}
 
 			} catch ( e ) {
 
@@ -321,6 +281,7 @@ class ThreeMFLoader extends Loader {
 
 			// PATCH: extract the filament/extruder palette once per document.
 			documentPalette = parsePalette( zip, textDecoder );
+			filament = filamentLookup( readModelSettings( zip[ PLATE_CONFIG ] ), documentPalette );
 			if ( documentPalette && documentPalette.length >= 3 ) {
 
 				documentBaseColor = [ documentPalette[ 0 ], documentPalette[ 1 ], documentPalette[ 2 ] ];
@@ -713,7 +674,7 @@ class ThreeMFLoader extends Loader {
 			componentData[ 'objectId' ] = componentNode.getAttribute( 'objectid' ); // required
 
 			// PATCH: production extension — the referenced object may live in another part.
-			componentData[ 'path' ] = componentNode.getAttribute( 'p:path' );
+			componentData[ 'path' ] = componentNode.getAttributeNS( PRODUCTION_NS, 'path' );
 
 			const transform = componentNode.getAttribute( 'transform' );
 
@@ -936,7 +897,7 @@ class ThreeMFLoader extends Loader {
 				const buildItem = {
 					objectId: itemNode.getAttribute( 'objectid' ),
 					// PATCH: production extension — item may reference an object in another part.
-					path: itemNode.getAttribute( 'p:path' )
+					path: itemNode.getAttributeNS( PRODUCTION_NS, 'path' )
 				};
 				const transform = itemNode.getAttribute( 'transform' );
 
@@ -1289,6 +1250,7 @@ class ThreeMFLoader extends Loader {
 				color: 0xffffff,
 				flatShading: true
 			} );
+			material.userData.unassigned = true;
 
 			const mesh = new Mesh( geometry, material );
 
@@ -1423,9 +1385,13 @@ class ThreeMFLoader extends Loader {
 
 		// PATCH: build a single vertex-colored mesh by decoding each triangle's paint
 		// code into colored sub-triangles. State n -> palette index (n - 1); state 0
-		// (unpainted) -> base color (palette index 0).
+		// (unpainted) inherits the build instance's filament. Remember offsets,
+		// not RGB matches: an explicit stroke can also use the first filament.
+		const unpainted = new WeakMap();
+
 		function buildPaintedMesh( meshData ) {
 
+			const baseFaces = [];
 			const positions = [];
 			const colors = [];
 			const vertices = meshData.vertices;
@@ -1446,6 +1412,10 @@ class ThreeMFLoader extends Loader {
 					r = palette[ idx * 3 ];
 					g = palette[ idx * 3 + 1 ];
 					b = palette[ idx * 3 + 2 ];
+
+				} else {
+
+					baseFaces.push( colors.length );
 
 				}
 
@@ -1471,6 +1441,7 @@ class ThreeMFLoader extends Loader {
 			const geometry = new BufferGeometry();
 			geometry.setAttribute( 'position', new Float32BufferAttribute( positions, 3 ) );
 			geometry.setAttribute( 'color', new Float32BufferAttribute( colors, 3 ) );
+			if ( baseFaces.length ) unpainted.set( geometry, baseFaces );
 			geometry.computeVertexNormals();
 
 			const material = new MeshStandardMaterial( {
@@ -1635,6 +1606,7 @@ class ThreeMFLoader extends Loader {
 				if ( build === undefined ) continue;
 
 				const object3D = build.clone();
+				object3D.userData.partId = component.objectId;
 
 				// apply component transform
 
@@ -1799,6 +1771,41 @@ class ThreeMFLoader extends Loader {
 				}
 
 				const object3D = built.clone();
+
+				// Components can be shared across builds with different filaments.
+				// Only replace unassigned materials on this instance, never paint or textures.
+				for ( const part of object3D.children ) {
+
+					const rgb = filament( buildItem.objectId, part.userData.partId );
+					if ( ! rgb ) continue;
+					part.traverse( node => {
+
+						const faces = unpainted.get( node.geometry );
+						if ( faces && ! rgb.every( ( c, i ) => c === documentBaseColor[ i ] ) ) {
+
+							// Share positions and normals but not this instance's color buffer.
+							const geometry = new BufferGeometry();
+							const { position, normal, color } = node.geometry.attributes;
+							const tint = color.clone();
+							for ( const offset of faces ) {
+
+								for ( let i = offset; i < offset + 9; i += 3 ) tint.array.set( rgb, i );
+
+							}
+							geometry.setAttribute( 'position', position );
+							geometry.setAttribute( 'normal', normal );
+							geometry.setAttribute( 'color', tint );
+							node.geometry = geometry;
+
+						}
+						if ( ! node.material?.userData?.unassigned ) return;
+						node.material = node.material.clone();
+						node.material.color.fromArray( rgb );
+						node.material.userData.unassigned = false;
+
+					} );
+
+				}
 
 				// apply transform
 

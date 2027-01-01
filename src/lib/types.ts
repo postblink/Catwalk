@@ -10,6 +10,8 @@ export type Library = {
   /** True when the folder didn't answer in time, like a NAS that's asleep or
    *  disconnected. root_exists is false as well. */
   root_silent: boolean;
+  /** True when opening the folder was denied. root_exists is false as well. */
+  root_denied: boolean;
 };
 
 /** How many of a library's indexed files sit at the same path in a folder. */

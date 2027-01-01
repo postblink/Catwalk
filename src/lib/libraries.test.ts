@@ -3,17 +3,89 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+vi.mock("./components/DetailPane.svelte", () => ({ default: () => {} }));
 
 import { invoke } from "@tauri-apps/api/core";
-import { loadLibraries } from "./libraries";
+import { open } from "@tauri-apps/plugin-dialog";
+import { render } from "svelte/server";
+import LibraryShell from "./components/LibraryShell.svelte";
+import { loadLibraries, restoreLibraryAccess } from "./libraries";
 
 const invokeMock = vi.mocked(invoke);
+const openMock = vi.mocked(open);
+
+const denied = {
+  id: "a", name: "Models", root_path: "/m", created_at: "now",
+  root_exists: false, root_silent: false, root_denied: true,
+};
+
+describe("restoreLibraryAccess", () => {
+  const onRestored = vi.fn(async (_id: string) => {});
+  beforeEach(() => {
+    invokeMock.mockReset();
+    openMock.mockReset();
+    onRestored.mockClear();
+  });
+
+  it("regrants only the same root, then refreshes the checked library", async () => {
+    openMock.mockResolvedValueOnce("/m");
+    invokeMock.mockResolvedValueOnce(undefined);
+    await restoreLibraryAccess(denied, () => true, onRestored);
+    expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: true, multiple: false }));
+    expect(invokeMock.mock.calls).toEqual([["relocate_library", { libraryId: "a", rootPath: "/m" }]]);
+    expect(onRestored).toHaveBeenCalledExactlyOnceWith("a");
+    expect(invokeMock.mock.invocationCallOrder[0]).toBeLessThan(onRestored.mock.invocationCallOrder[0]);
+  });
+
+  it.each([[null, undefined], ["/other", "different-folder"]] as const)(
+    "does not mutate or refresh after picking %s", async (picked, outcome) => {
+      openMock.mockResolvedValueOnce(picked);
+      expect(await restoreLibraryAccess(denied, () => true, onRestored)).toBe(outcome);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(onRestored).not.toHaveBeenCalled();
+    },
+  );
+
+  it("drops the choice if the checked library changes while the picker is open", async () => {
+    let current = true;
+    openMock.mockImplementationOnce(async () => {
+      current = false;
+      return "/m";
+    });
+    await restoreLibraryAccess(denied, () => current, onRestored);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(onRestored).not.toHaveBeenCalled();
+  });
+
+  it("keeps the native error without reporting a refresh as successful", async () => {
+    openMock.mockResolvedValueOnce("/m");
+    invokeMock.mockRejectedValueOnce("Permission denied");
+    await expect(restoreLibraryAccess(denied, () => true, onRestored)).rejects.toBe("Permission denied");
+    expect(onRestored).not.toHaveBeenCalled();
+  });
+});
+
+describe("library folder notice", () => {
+  it.each([
+    ["denied", denied, "doesn't have permission", true, true],
+    ["missing", { ...denied, root_denied: false }, "isn't where Catwalk left it", false, true],
+    ["silent", { ...denied, root_denied: false, root_silent: true }, "isn't answering", false, false],
+  ] as const)("shows the appropriate recovery controls for a %s root", (_state, library, message, restore, find) => {
+    const { body } = render(LibraryShell, {
+      props: { libraries: [library], scanOnOpen: null, onLibrariesChanged: async () => {} },
+    });
+    expect(body).toContain(message);
+    expect(body.includes("Restore access…")).toBe(restore);
+    expect(body.includes("Find folder…")).toBe(find);
+  });
+});
 
 describe("loadLibraries", () => {
   beforeEach(() => invokeMock.mockReset());
 
   it("returns the libraries the backend lists", async () => {
-    const lib = { id: "a", name: "Models", root_path: "/m", created_at: "now", root_exists: true, root_silent: false };
+    const lib = { ...denied, root_exists: true, root_denied: false };
     invokeMock.mockResolvedValueOnce(null).mockResolvedValueOnce([lib]);
     expect(await loadLibraries()).toEqual({ libraries: [lib], error: null, problem: null });
     expect(invokeMock).toHaveBeenCalledWith("list_libraries");

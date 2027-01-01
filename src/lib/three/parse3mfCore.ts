@@ -20,6 +20,8 @@ import { unzipBounded, DEFAULT_UNZIP_LIMITS, type UnzipLimits } from "./boundedU
 // subpath is the same parser with zero Node built-in imports.
 import { parse as parseXml, type TNode } from "txml/txml";
 import { decodePaintedTriangle } from "./paint3mf";
+import { hexToLinear, parsePalette } from "./filamentPalette";
+import { PLATE_CONFIG, readPlateMembership, readModelSettings, filamentLookup } from "./plateMembership";
 
 export type MeshKind = "painted" | "default";
 
@@ -28,7 +30,7 @@ export interface MeshBuffers {
   kind: MeshKind;
   positions: Float32Array;
   normals: Float32Array;
-  /** Per-vertex linear RGB; present only for painted meshes. */
+  /** Linear RGB: one triple for a solid filament, one per vertex for paint. */
   colors: Float32Array | null;
   /** Triangle indices; present only for plain (indexed) meshes. */
   index: Uint32Array | null;
@@ -39,6 +41,13 @@ export interface Parse3mfResult {
   /** Why the fast path bailed (for logging); set when supported === false. */
   reason?: string;
   meshes: MeshBuffers[];
+  /** Opt-in only: plates by ID, with indices into `meshes` in build order. Null if unknown. */
+  plateMembership?: { plateId: number; meshIndices: number[] }[] | null;
+}
+
+export interface Parse3mfOptions {
+  /** Read slicer plate and filament assignments without changing geometry. */
+  includePlateMembership?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -82,67 +91,6 @@ function findDeep(nodes: (TNode | string)[], tag: string): TNode | null {
     const inner = findDeep(n.children, tag);
     if (inner) return inner;
   }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
-// Color: sRGB hex -> linear (mirrors three's Color.setStyle with SRGBColorSpace)
-// ---------------------------------------------------------------------------
-
-function srgbToLinear(c: number): number {
-  return c < 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-}
-
-/** Parse "#rrggbb" (or longer) to a linear RGB triplet, or null if malformed. */
-function hexToLinear(hex: string): [number, number, number] | null {
-  const h = hex.trim();
-  if (h.length < 7 || h.charAt(0) !== "#") return null;
-  const r = parseInt(h.substring(1, 3), 16);
-  const g = parseInt(h.substring(3, 5), 16);
-  const b = parseInt(h.substring(5, 7), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
-  return [srgbToLinear(r / 255), srgbToLinear(g / 255), srgbToLinear(b / 255)];
-}
-
-/**
- * Extract the filament/extruder palette as a flat linear-RGB Float32Array
- * (index 0 == filament/extruder 1), matching ThreeMFLoader.parsePalette.
- */
-function parsePalette(zip: Record<string, Uint8Array>, dec: TextDecoder): Float32Array | null {
-  const toTriplets = (hexes: unknown[]): Float32Array | null => {
-    const out: number[] = [];
-    for (const hx of hexes) {
-      const lin = hexToLinear(String(hx).substring(0, 7));
-      if (lin) out.push(lin[0], lin[1], lin[2]);
-    }
-    return out.length ? new Float32Array(out) : null;
-  };
-
-  // Bambu Studio / OrcaSlicer: JSON project settings with filament_colour.
-  const bambu = zip["Metadata/project_settings.config"];
-  if (bambu) {
-    try {
-      const json = JSON.parse(dec.decode(bambu));
-      if (Array.isArray(json.filament_colour)) return toTriplets(json.filament_colour);
-    } catch {
-      /* fall through */
-    }
-  }
-
-  // PrusaSlicer: INI-style; prefer extruder_colour, fall back to filament_colour.
-  const prusa = zip["Metadata/Slic3r_PE.config"];
-  if (prusa) {
-    const text = dec.decode(prusa);
-    const readKey = (key: string): string[] | null => {
-      const m = text.match(new RegExp("^[;\\s]*" + key + "\\s*=\\s*(.+)$", "m"));
-      if (!m) return null;
-      const parts = m[1].split(";").map((s) => s.trim()).filter((s) => s.length);
-      return parts.length ? parts : null;
-    };
-    const colours = readKey("extruder_colour") || readKey("filament_colour");
-    if (colours) return toTriplets(colours);
-  }
-
   return null;
 }
 
@@ -362,7 +310,21 @@ function parseMesh(meshNode: TNode, resourceIds: Set<string>, objectPid: string 
   return { vertices, triangles, props, hasPaint, usesResources };
 }
 
-function parseObject(objectNode: TNode, resourceIds: Set<string>): ObjectData {
+const PRODUCTION_NS = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+
+// txml retains qualified names but doesn't resolve namespaces. The nearest
+// declaration wins, even if it rebinds the usual `p` prefix to something else.
+function productionPath(node: TNode, ...parents: TNode[]): string | null {
+  for (const [key, value] of Object.entries(node.attributes)) {
+    if (!key.endsWith(":path") || typeof value !== "string") continue;
+    const declaration = `xmlns:${key.slice(0, -5)}`;
+    const scope = [node, ...parents].find(n => Object.hasOwn(n.attributes, declaration));
+    if (scope?.attributes[declaration] === PRODUCTION_NS) return value;
+  }
+  return null;
+}
+
+function parseObject(objectNode: TNode, resourceIds: Set<string>, resources: TNode, model: TNode): ObjectData {
   const attrs = objectNode.attributes;
   const id = attrs.id as string;
   const pid = (attrs.pid as string) ?? undefined;
@@ -385,7 +347,7 @@ function parseObject(objectNode: TNode, resourceIds: Set<string>): ObjectData {
       const tf = ca.transform as string | undefined;
       return {
         objectId: ca.objectid as string,
-        path: (ca["p:path"] as string) ?? null,
+        path: productionPath(c, componentsNode, objectNode, resources, model),
         transform: tf ? parseTransform(tf) : null,
       };
     });
@@ -445,7 +407,7 @@ function parseModelPart(xmlText: string): ModelPart {
       throw new UnsupportedError("implicit functions");
     }
     for (const objNode of childrenByTag(resourcesNode, "object")) {
-      const obj = parseObject(objNode, resourceIds);
+      const obj = parseObject(objNode, resourceIds, resourcesNode, modelNode);
       objects.set(obj.id, obj);
     }
   }
@@ -458,7 +420,7 @@ function parseModelPart(xmlText: string): ModelPart {
       const tf = ia.transform as string | undefined;
       build.push({
         objectId: ia.objectid as string,
-        path: (ia["p:path"] as string) ?? null,
+        path: productionPath(item, buildNode, modelNode),
         transform: tf ? parseTransform(tf) : null,
       });
     }
@@ -471,11 +433,13 @@ function parseModelPart(xmlText: string): ModelPart {
 // Mesh assembly into world-space buffers
 // ---------------------------------------------------------------------------
 
-function buildPainted(mesh: MeshData, worldVerts: Float32Array, palette: Float32Array): MeshBuffers {
+function buildPainted(
+  mesh: MeshData, worldVerts: Float32Array, palette: Float32Array, base: Float32Array,
+): MeshBuffers {
   const positions: number[] = [];
   const colors: number[] = [];
   const paletteLen = palette.length / 3;
-  const baseR = palette[0], baseG = palette[1], baseB = palette[2];
+  const [baseR, baseG, baseB] = base;
 
   const sink = (
     ax: number, ay: number, az: number,
@@ -619,7 +583,7 @@ function fetchRootModelPath(relsText: string): string | null {
   return null;
 }
 
-/** The only archive entries this parser reads; nothing else is inflated. */
+/** The only archive entries read by the default aggregate parse. */
 function isParsedEntry(name: string): boolean {
   return (
     /_rels\/.rels$/.test(name) ||
@@ -639,9 +603,13 @@ function isParsedEntry(name: string): boolean {
 export function parse3mf(
   buffer: ArrayBuffer,
   limits: UnzipLimits = DEFAULT_UNZIP_LIMITS,
+  options: Parse3mfOptions = {},
 ): Parse3mfResult {
   const dec = new TextDecoder();
-  const zip = unzipBounded(new Uint8Array(buffer), isParsedEntry, limits);
+  const { includePlateMembership = false } = options;
+  const zip = unzipBounded(new Uint8Array(buffer), name => (
+    isParsedEntry(name) || (includePlateMembership && name === PLATE_CONFIG)
+  ), limits);
 
   // Locate parts.
   let relsName: string | undefined;
@@ -670,7 +638,9 @@ export function parse3mf(
 
     const meshes: MeshBuffers[] = [];
 
-    const emit = (partPath: string, objectId: string, matrix: Affine) => {
+    const settings = readModelSettings(zip[PLATE_CONFIG]);
+    const filament = filamentLookup(settings, palette);
+    const emit = (partPath: string, objectId: string, matrix: Affine, buildId: string, partId?: string) => {
       const part = parts.get(partPath);
       if (!part) throw new UnsupportedError("missing part " + partPath);
       const obj = part.objects.get(objectId);
@@ -682,12 +652,15 @@ export function parse3mf(
 
         // Proprietary paint takes precedence (matches ThreeMFLoader.buildGroup).
         if (palette !== null && mesh.hasPaint) {
-          meshes.push(buildPainted(mesh, worldVerts, palette));
+          const base = filament(buildId, partId) ?? palette;
+          meshes.push(buildPainted(mesh, worldVerts, palette, base));
           return;
         }
         // Plain geometry, no per-triangle resources.
         if (!mesh.usesResources) {
-          meshes.push(buildDefault(mesh, worldVerts));
+          const plain = buildDefault(mesh, worldVerts);
+          plain.colors = filament(buildId, partId);
+          meshes.push(plain);
           return;
         }
 
@@ -722,21 +695,41 @@ export function parse3mf(
         for (const comp of obj.components) {
           const childPath = resolvePartPath(comp.path, partPath);
           const childMatrix = comp.transform ? multiplyAffine(matrix, comp.transform) : matrix;
-          emit(childPath, comp.objectId, childMatrix);
+          emit(childPath, comp.objectId, childMatrix, buildId, partId ?? comp.objectId);
         }
         return;
       }
       // Object with neither mesh nor components: nothing to draw.
     };
 
+    const plates = settings ? readPlateMembership(
+      settings,
+      rootPart.build.map(item => ({ objectId: item.objectId, partPath: resolvePartPath(item.path, rootPath) })),
+    ) : null;
+    const meshStarts: number[] | null = plates ? [] : null;
     for (const item of rootPart.build) {
+      meshStarts?.push(meshes.length);
       const refPath = resolvePartPath(item.path, rootPath);
       const matrix = item.transform ?? IDENTITY;
-      emit(refPath, item.objectId, matrix);
+      emit(refPath, item.objectId, matrix, item.objectId);
     }
 
     if (meshes.length === 0) return { supported: false, reason: "no meshes emitted", meshes: [] };
-    return { supported: true, meshes };
+    const result: Parse3mfResult = { supported: true, meshes };
+    if (includePlateMembership) {
+      result.plateMembership = null;
+      if (plates && meshStarts) {
+        meshStarts.push(meshes.length);
+        result.plateMembership = Array.from(plates, ([plateId, buildIndices]) => {
+          const meshIndices: number[] = [];
+          for (const index of buildIndices) {
+            for (let mesh = meshStarts[index]; mesh < meshStarts[index + 1]; mesh++) meshIndices.push(mesh);
+          }
+          return { plateId, meshIndices };
+        }).sort((a, b) => a.plateId - b.plateId);
+      }
+    }
+    return result;
   } catch (e) {
     if (e instanceof UnsupportedError) {
       return { supported: false, reason: e.message, meshes: [] };

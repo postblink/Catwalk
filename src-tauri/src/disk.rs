@@ -18,6 +18,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
     Ready,
+    /// The directory may exist, but this process cannot list it.
+    Denied,
     /// Not there, or not a folder.
     Gone,
     /// No answer yet. Nothing can be said about what's in it.
@@ -33,13 +35,42 @@ fn unanswered() -> MutexGuard<'static, BTreeSet<PathBuf>> {
 }
 
 pub async fn check(folder: &Path) -> Folder {
-    ask(folder, PATIENCE, Path::is_dir).await
+    ask(folder, PATIENCE, readable).await
+}
+
+pub async fn check_library(_id: String, folder: &Path) -> Folder {
+    ask(folder, PATIENCE, move |path| {
+        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+        if !crate::mac_access::resume(&_id, path.to_str().unwrap_or_default()) {
+            return without_scope(path);
+        }
+        readable(path)
+    })
+    .await
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+fn without_scope(path: &Path) -> Folder {
+    // A disconnected volume can also prevent bookmark resolution. Only an
+    // explicit missing path can change the diagnosis, never grant access.
+    match std::fs::read_dir(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Folder::Gone,
+        _ => Folder::Denied,
+    }
+}
+
+fn readable(path: &Path) -> Folder {
+    match std::fs::read_dir(path) {
+        Ok(_) => Folder::Ready,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Folder::Denied,
+        Err(_) => Folder::Gone,
+    }
 }
 
 async fn ask(
     folder: &Path,
     patience: Duration,
-    is_dir: impl FnOnce(&Path) -> bool + Send + 'static,
+    probe: impl FnOnce(&Path) -> Folder + Send + 'static,
 ) -> Folder {
     if unanswered().contains(folder) {
         return Folder::Silent;
@@ -48,7 +79,7 @@ async fn ask(
     let question = tokio::task::spawn_blocking({
         let (folder, answered) = (folder.to_path_buf(), answered.clone());
         move || {
-            let ready = is_dir(&folder);
+            let ready = probe(&folder);
             let mut open = unanswered();
             answered.store(true, Ordering::Relaxed);
             open.remove(&folder);
@@ -56,7 +87,7 @@ async fn ask(
         }
     });
     match tokio::time::timeout(patience, question).await {
-        Ok(Ok(true)) => Folder::Ready,
+        Ok(Ok(status)) => status,
         Ok(_) => Folder::Gone,
         Err(_) => {
             let mut open = unanswered();
@@ -73,9 +104,17 @@ async fn ask(
 pub async fn require(folder: &Path) -> AppResult<()> {
     match check(folder).await {
         Folder::Ready => Ok(()),
+        Folder::Denied => Err(denied(folder)),
         Folder::Gone => Err(AppError::NotFound),
         Folder::Silent => Err(silent(folder)),
     }
+}
+
+pub fn denied(folder: &Path) -> AppError {
+    AppError::InvalidInput(format!(
+        "Catwalk needs permission to read {}. Check folder access and try again.",
+        folder.display()
+    ))
 }
 
 pub fn silent(folder: &Path) -> AppError {
@@ -135,6 +174,30 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    #[test]
+    fn missing_volume_is_not_a_revoked_grant() {
+        let dir = std::env::temp_dir();
+        assert_eq!(without_scope(&dir), Folder::Denied);
+        let missing = dir.join(uuid::Uuid::new_v4().to_string());
+        assert_eq!(without_scope(&missing), Folder::Gone);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn permission_denied_is_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("catwalk-denied-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = std::fs::read_dir(&dir).is_err();
+        let answer = check(&dir).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        if denied {
+            assert_eq!(answer, Folder::Denied);
+        }
+    }
+
     #[tokio::test]
     async fn a_folder_is_ready_or_gone() {
         let dir = std::env::temp_dir().join(format!("catwalk-disk-{}", uuid::Uuid::new_v4()));
@@ -151,7 +214,11 @@ mod tests {
         let folder = PathBuf::from("/nas/that/hangs");
         let (wake, asleep) = channel::<()>();
         let short = Duration::from_millis(30);
-        let first = ask(&folder, short, move |_| asleep.recv().is_ok()).await;
+        let first = ask(&folder, short, move |_| {
+            asleep.recv().unwrap();
+            Folder::Ready
+        })
+        .await;
         assert_eq!(first, Folder::Silent);
         // Nobody is asked while the first question is open.
         let second = ask(&folder, short, |_| panic!("asked twice")).await;
@@ -162,7 +229,7 @@ mod tests {
         while unanswered().contains(&folder) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(ask(&folder, short, |_| true).await, Folder::Ready);
+        assert_eq!(ask(&folder, short, |_| Folder::Ready).await, Folder::Ready);
     }
 
     #[test]

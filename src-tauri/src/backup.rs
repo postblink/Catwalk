@@ -7,6 +7,7 @@ use crate::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashMap;
+#[cfg(any(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
 use std::io::Write;
 use std::path::Path;
 
@@ -276,6 +277,24 @@ pub async fn restore_from_file(pool: &SqlitePool, path: &Path) -> AppResult<usiz
     Ok(count)
 }
 
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn cw_save_backup(path: *const c_char, data: *const u8, len: usize) -> i32;
+    }
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| AppError::InvalidInput("Invalid backup path".into()))?;
+    // SAFETY: Foundation uses both buffers synchronously and retains neither.
+    let error = unsafe { cw_save_backup(path.as_ptr(), bytes.as_ptr(), bytes.len()) };
+    if error != 0 {
+        return Err(std::io::Error::from_raw_os_error(error).into());
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 fn atomic_write(path: &Path, bytes: &[u8]) -> AppResult<()> {
     let parent = path.parent().ok_or_else(|| {
         AppError::InvalidInput("Backup destination needs a parent directory".into())
