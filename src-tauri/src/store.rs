@@ -1,4 +1,4 @@
-//! Running as the Microsoft Store version of Catwalk.
+//! Store-managed updates and Windows package storage are separate decisions.
 //!
 //! It's the same program, but Windows treats an app from the Store differently
 //! in two ways that matter here: the Store does the updating, and new files in
@@ -6,9 +6,19 @@
 
 use std::path::{Path, PathBuf};
 
-/// Whether Windows started this copy from a Store package.
+fn managed_updates(windows_package: bool, mac_store: bool) -> bool {
+    windows_package || mac_store
+}
+
 #[tauri::command]
 pub fn is_store_app() -> bool {
+    managed_updates(
+        windows_package(),
+        cfg!(all(target_os = "macos", feature = "mac-app-store")),
+    )
+}
+
+pub fn windows_package() -> bool {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
@@ -55,6 +65,19 @@ mod tests {
         assert_eq!(data_dir(app_data.clone(), None, true), app_data);
     }
 
+    #[test]
+    fn mac_store_updates_never_change_the_catalog_location() {
+        let profile = PathBuf::from("container/Application Support/test");
+        assert_eq!(
+            data_dir(profile.clone(), Some(Path::new("home")), false),
+            profile
+        );
+        assert!(managed_updates(false, true));
+        assert!(managed_updates(true, false));
+        assert!(!managed_updates(false, false));
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     #[test]
     fn an_ordinary_program_is_not_a_store_app() {
         assert!(!is_store_app());

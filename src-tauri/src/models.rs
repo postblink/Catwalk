@@ -382,15 +382,17 @@ pub async fn save_thumbnail(
 // Decoded-geometry cache
 //
 // The frontend worker parses a model into plain mesh buffers (positions /
-// normals / colors / index), serializes them to a compact `CWD1` blob, and
+// normals / colors / index), serializes them to a compact `CWD1` or `CWD2` blob, and
 // hands it here to persist. On a later load the blob is read back and wrapped in
 // THREE objects directly, skipping the file read + parse entirely. Like
 // thumbnails, entries are content-addressed by the model's byte hash so
 // identical files share one cache file and a changed file misses naturally.
 // ---------------------------------------------------------------------------
 
-/// Magic header every serialized decode blob starts with (see decodeCache.ts).
-const DECODE_MAGIC: [u8; 4] = *b"CWD1";
+/// CWD2 adds per-mesh plate IDs for 3MF. Plain meshes still use CWD1.
+fn valid_decode_header(data: &[u8]) -> bool {
+    data.starts_with(b"CWD1") || data.starts_with(b"CWD2")
+}
 
 /// Resolve a model id to its sanitized, content-addressed cache key. Prefers the
 /// byte hash (so identical files share an entry); falls back to the model id.
@@ -463,15 +465,15 @@ pub async fn has_cached_decode(state: State<'_, AppState>, model_id: String) -> 
     Ok(state.decode_dir.join(format!("{key}.bin")).is_file())
 }
 
-/// Persist a decode blob produced by the frontend worker. Validates the `CWD1`
-/// magic before writing so only well-formed blobs reach the cache.
+/// Persist a decode blob produced by the frontend worker. Check the format
+/// marker here; the frontend validates the full layout on read.
 #[tauri::command]
 pub async fn save_cached_decode(
     state: State<'_, AppState>,
     model_id: String,
     data: Vec<u8>,
 ) -> AppResult<()> {
-    if data.len() < 4 || data[..4] != DECODE_MAGIC {
+    if !valid_decode_header(&data) {
         return Err(crate::error::AppError::InvalidInput(
             "Decode blob has a bad magic header".into(),
         ));

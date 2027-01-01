@@ -8,33 +8,36 @@
 // (finalizeObject) re-runs on load, so it stays format-correct without baking a
 // camera-relative transform into the cache.
 //
-// Blob format "CWD1" (little-endian):
-//   [0..4)   magic 'C''W''D''1'
+// Blob format "CWD1" (legacy and STL/OBJ) or "CWD2" (plate-aware 3MF) (little-endian):
+//   [0..4)   magic CWD1 or CWD2
 //   [4..8)   u32 meshCount
-//   then meshCount descriptors, 20 bytes each:
+//   then meshCount descriptors, 20 or 28 bytes each:
 //     u32 kind (0=default, 1=painted)
 //     u32 positions length (float count)
 //     u32 normals   length (float count)
 //     u32 colors    length (float count; 0 = none)
 //     u32 index     length (uint count;  0 = none)
+//     CWD2 only: f64 positive safe integer plate ID (0 for unknown)
 //   then the data section: each mesh's positions, normals, [colors], [index]
 //   back to back (Float32 / Uint32). Header is 4-byte aligned and every array
 //   is 4-byte elements, but reads use ArrayBuffer.slice() (which copies to a
 //   fresh 0-offset buffer) so alignment is never an issue.
 
 import { invoke } from "@tauri-apps/api/core";
-import type { MeshBuffers } from "./parse3mfCore";
+import type { MeshBuffers, Parse3mfResult } from "./parse3mfCore";
 
-const MAGIC = [0x43, 0x57, 0x44, 0x31] as const; // "CWD1"
+export type DecodedPreview = Pick<Parse3mfResult, "meshes" | "plateMembership">;
+const CWD1 = 0x43574431;
+const CWD2 = 0x43574432;
 const HEADER_FIXED = 8; // magic + meshCount
 const DESC_BYTES = 20; // 5 * u32 per mesh
 
 /** Don't persist absurdly large decodes (e.g. a heavily subdivided painted mesh). */
 const MAX_DECODE_BYTES = 96 * 1024 * 1024;
 
-/** Serialize parsed mesh buffers into a single CWD1 ArrayBuffer. */
-export function serializeDecode(meshes: MeshBuffers[]): ArrayBuffer {
-  const headerBytes = HEADER_FIXED + meshes.length * DESC_BYTES;
+export function serializeDecode(meshes: MeshBuffers[], plates?: DecodedPreview["plateMembership"]): ArrayBuffer {
+  const stride = plates === undefined ? DESC_BYTES : DESC_BYTES + 8;
+  const headerBytes = HEADER_FIXED + meshes.length * stride;
   let dataBytes = 0;
   for (const m of meshes) {
     dataBytes += m.positions.byteLength + m.normals.byteLength;
@@ -42,11 +45,18 @@ export function serializeDecode(meshes: MeshBuffers[]): ArrayBuffer {
     if (m.index) dataBytes += m.index.byteLength;
   }
 
+  // Skip oversized entries before duplicating the model in memory.
+  if (headerBytes + dataBytes > MAX_DECODE_BYTES) throw new RangeError("decode exceeds cache limit");
   const buf = new ArrayBuffer(headerBytes + dataBytes);
   const dv = new DataView(buf);
   const u8 = new Uint8Array(buf);
 
-  for (let i = 0; i < MAGIC.length; i++) dv.setUint8(i, MAGIC[i]);
+  dv.setUint32(0, plates === undefined ? CWD1 : CWD2);
+  for (const plate of plates ?? []) {
+    for (const index of plate.meshIndices) {
+      dv.setFloat64(HEADER_FIXED + index * stride + DESC_BYTES, plate.plateId, true);
+    }
+  }
   dv.setUint32(4, meshes.length, true);
 
   let h = HEADER_FIXED;
@@ -62,7 +72,7 @@ export function serializeDecode(meshes: MeshBuffers[]): ArrayBuffer {
     dv.setUint32(h + 8, m.normals.length, true);
     dv.setUint32(h + 12, m.colors ? m.colors.length : 0, true);
     dv.setUint32(h + 16, m.index ? m.index.length : 0, true);
-    h += DESC_BYTES;
+    h += stride;
 
     copy(m.positions);
     copy(m.normals);
@@ -73,16 +83,15 @@ export function serializeDecode(meshes: MeshBuffers[]): ArrayBuffer {
   return buf;
 }
 
-/** Parse a CWD1 ArrayBuffer back into mesh buffers. Throws on a malformed or truncated blob. */
-export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
+export function decodePreview(buf: ArrayBuffer): DecodedPreview {
   const dv = new DataView(buf);
   if (buf.byteLength < HEADER_FIXED) throw new Error("decode blob too small");
-  for (let i = 0; i < MAGIC.length; i++) {
-    if (dv.getUint8(i) !== MAGIC[i]) throw new Error("bad decode magic");
-  }
-
+  const magic = dv.getUint32(0);
+  if (magic !== CWD1 && magic !== CWD2) throw new Error("bad decode magic");
+  const stride = magic === CWD1 ? DESC_BYTES : DESC_BYTES + 8;
+  const plates = new Map<number, number[]>();
   const count = dv.getUint32(4, true);
-  const headerBytes = HEADER_FIXED + count * DESC_BYTES;
+  const headerBytes = HEADER_FIXED + count * stride;
   if (headerBytes > buf.byteLength) throw new Error("decode blob truncated (header)");
   const descs: { kind: number; pos: number; norm: number; col: number; idx: number }[] = [];
   let h = HEADER_FIXED;
@@ -94,7 +103,14 @@ export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
       col: dv.getUint32(h + 12, true),
       idx: dv.getUint32(h + 16, true),
     });
-    h += DESC_BYTES;
+    if (magic === CWD2) {
+      const id = dv.getFloat64(h + DESC_BYTES, true);
+      if (!Number.isSafeInteger(id) || id < 0) throw new Error("invalid plate ID");
+      let indices = plates.get(id);
+      if (!indices) plates.set(id, (indices = []));
+      indices.push(i);
+    }
+    h += stride;
   }
 
   // A file cut short mid-write still has a valid header, and slice() would
@@ -126,30 +142,37 @@ export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
     meshes.push({ kind: d.kind === 1 ? "painted" : "default", positions, normals, colors, index });
   }
 
-  return meshes;
+  if (magic === CWD1) return { meshes };
+  if (plates.has(0) && plates.size > 1) throw new Error("incomplete plate membership");
+  const plateMembership = plates.has(0) ? null : Array.from(plates, ([plateId, meshIndices]) =>
+    ({ plateId, meshIndices })).sort((a, b) => a.plateId - b.plateId);
+  return { meshes, plateMembership };
+}
+
+export function deserializeDecode(buf: ArrayBuffer): MeshBuffers[] {
+  return decodePreview(buf).meshes;
 }
 
 // --- Rust IPC wrappers ------------------------------------------------------
 
 /** Fetch a model's cached decode, or null on a miss (NotFound) / any error. */
-export async function readCachedDecode(modelId: string): Promise<MeshBuffers[] | null> {
+export async function readCachedDecode(modelId: string): Promise<DecodedPreview | null> {
   try {
     const buf = await invoke<ArrayBuffer>("read_cached_decode", { modelId });
-    return deserializeDecode(buf);
+    return decodePreview(buf);
   } catch {
     return null; // miss or corrupt blob — caller falls back to a fresh parse
   }
 }
 
 /** Persist a decode (best-effort, fire-and-forget). Oversized blobs are skipped. */
-export function saveCachedDecode(modelId: string, meshes: MeshBuffers[]): void {
+export function saveCachedDecode(modelId: string, result: DecodedPreview): void {
   let blob: ArrayBuffer;
   try {
-    blob = serializeDecode(meshes);
+    blob = serializeDecode(result.meshes, result.plateMembership);
   } catch {
     return;
   }
-  if (blob.byteLength > MAX_DECODE_BYTES) return;
   // Tauri v2 transfers a Uint8Array arg as raw bytes (no JSON number[] bloat).
   invoke("save_cached_decode", { modelId, data: new Uint8Array(blob) }).catch(() => {});
 }

@@ -27,9 +27,11 @@
   });
 </script>
 
-<T.PerspectiveCamera makeDefault position={[dist, dist * 0.8, dist]} fov={45} near={0.01} far={dist * 100}>
-  <OrbitControls enableDamping dampingFactor={0.08} target={[0, 0, 0]} />
-</T.PerspectiveCamera>
+{#key object}
+  <T.PerspectiveCamera makeDefault position={[dist, dist * 0.8, dist]} fov={45} near={0.01} far={dist * 100}>
+    <OrbitControls enableDamping dampingFactor={0.08} target={[0, 0, 0]} />
+  </T.PerspectiveCamera>
+{/key}
 
 <T.AmbientLight intensity={0.55} />
 <T.HemisphereLight args={[0xbd93f9, 0x282a36, 0.5]} />
@@ -37,6 +39,6 @@
 <T.DirectionalLight position={[-dist, dist * 0.5, -dist]} intensity={0.4} />
 
 {#if object}
-  <T is={object} />
+  <T is={object} dispose={false} />
   <T.GridHelper args={[radius * 5, 24, 0x44475a, 0x343746]} position.y={-radius} />
 {/if}

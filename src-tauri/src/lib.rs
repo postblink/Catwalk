@@ -5,6 +5,8 @@ mod db;
 mod disk;
 mod error;
 mod libraries;
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+mod mac_access;
 mod models;
 mod open_with;
 mod parsers;
@@ -68,7 +70,7 @@ pub fn run() {
             let data_dir = store::data_dir(
                 app.path().app_data_dir().expect("app data dir resolvable"),
                 dirs::home_dir().as_deref(),
-                store::is_store_app(),
+                store::windows_package(),
             );
             startup::init_state(app, &data_dir);
             Ok(())
@@ -119,6 +121,12 @@ pub fn run() {
             collections::create_collection,
             collections::delete_collection,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, _event| {
+            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                mac_access::close_all();
+            }
+        });
 }

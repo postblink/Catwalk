@@ -1,6 +1,6 @@
 [package]
 name = "catwalk"
-version = "0.2.1"
+version = "0.3.0"
 description = "Open-source, cross-platform model organizer for 3D printer models"
 authors = ["Lucas <lucas@postblink.wtf>"]
 edition = "2021"
@@ -9,6 +9,9 @@ license = "AGPL-3.0-or-later"
 [lib]
 name = "catwalk_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+mac-app-store = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

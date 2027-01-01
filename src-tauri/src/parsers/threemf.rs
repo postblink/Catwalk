@@ -86,13 +86,25 @@ pub fn parse(path: &Path) -> std::io::Result<ThreeMfData> {
     let flavor = detect_flavor(&names, &mut zip);
     data.format = flavor.as_str().to_string();
 
-    if let Some(xml) = read_entry_str(
-        &mut zip,
-        &names,
-        "Metadata/slice_info.config",
-        MAX_CONFIG_BYTES,
-    ) {
-        parse_slice_info(&xml, &mut data);
+    let mut slice_entries = names
+        .iter()
+        .filter(|name| name.eq_ignore_ascii_case("Metadata/slice_info.config"));
+    let can_fall_back = match slice_entries.next() {
+        None => true,
+        Some(name) => match read_entry_bytes(&mut zip, name, MAX_CONFIG_BYTES) {
+            Some(bytes) => {
+                let xml = String::from_utf8_lossy(&bytes);
+                let complete = parse_slice_info(&xml, &mut data);
+                complete
+                    && matches!(xml, std::borrow::Cow::Borrowed(_))
+                    && slice_entries.next().is_none()
+            }
+            None => false,
+        },
+    };
+    if can_fall_back && data.plate_count.is_none() && matches!(flavor, Flavor::Bambu | Flavor::Orca)
+    {
+        data.plate_count = read_model_settings_plate_count(&mut zip, &names);
     }
     if let Some(json) = read_entry_str(
         &mut zip,
@@ -289,10 +301,15 @@ fn find_model_document(names: &[String]) -> Option<String> {
 }
 
 /// Parse Bambu/Orca `slice_info.config` (XML): plate count, print time, weight,
-/// filament types.
-fn parse_slice_info(xml: &str, data: &mut ThreeMfData) {
+/// filament types. Return whether a complete config was read, so an unreadable
+/// or truncated config is not mistaken for a project with no sliced plates.
+fn parse_slice_info(xml: &str, data: &mut ThreeMfData) -> bool {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
+
+    let mut depth = 0usize;
+    let mut saw_config = false;
+    let mut structurally_valid = true;
 
     let mut plate_count = 0i64;
     let mut total_seconds = 0i64;
@@ -302,11 +319,23 @@ fn parse_slice_info(xml: &str, data: &mut ThreeMfData) {
     let mut filaments: Vec<String> = Vec::new();
 
     let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+    let complete = loop {
+        let position = reader.buffer_position();
+        let event = reader.read_event_into(&mut buf);
+        match event {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let tag = e.name();
                 let tag = tag.as_ref();
+                if depth == 0 {
+                    structurally_valid &= !saw_config && tag == "config";
+                    saw_config = true;
+                }
+                if matches!(event, Ok(Event::Start(_))) {
+                    depth += 1;
+                }
+                if plate_count == 0 && structurally_valid {
+                    structurally_valid = e.attributes().all(|attr| attr.is_ok());
+                }
                 if tag == "plate" {
                     plate_count += 1;
                 } else if tag == "metadata" {
@@ -361,12 +390,20 @@ fn parse_slice_info(xml: &str, data: &mut ThreeMfData) {
                     }
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::DocType(_)) => structurally_valid = false,
+            Ok(Event::Decl(decl)) if position != 0 || decl.version().is_err() => {
+                structurally_valid = false;
+            }
+            Ok(Event::Text(_) | Event::CData(_) | Event::GeneralRef(_)) if depth == 0 => {
+                structurally_valid = false;
+            }
+            Ok(Event::Eof) => break structurally_valid && saw_config && depth == 0,
+            Err(_) => break false,
             _ => {}
         }
         buf.clear();
-    }
+    };
 
     if plate_count > 0 {
         data.plate_count = Some(plate_count);
@@ -379,6 +416,101 @@ fn parse_slice_info(xml: &str, data: &mut ThreeMfData) {
     }
     if !filaments.is_empty() {
         data.filament_types = filaments;
+    }
+    complete
+}
+
+/// Unsliced Bambu/Orca projects can still record build plates in model settings.
+fn read_model_settings_plate_count<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    names: &[String],
+) -> Option<i64> {
+    let mut candidates = names
+        .iter()
+        .filter(|name| name.eq_ignore_ascii_case("Metadata/model_settings.config"));
+    let name = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let bytes = read_entry_bytes(zip, name, MAX_CONFIG_BYTES)?;
+    model_settings_plate_count(std::str::from_utf8(&bytes).ok()?)
+}
+
+fn model_settings_plate_count(xml: &str) -> Option<i64> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().check_comments = true;
+    reader.config_mut().trim_text(true);
+    let mut saw_config = false;
+    let mut depth = 0usize;
+    let mut in_plate = false;
+    let mut plate_id = None;
+    let mut plate_ids = std::collections::HashSet::new();
+
+    loop {
+        let position = reader.buffer_position();
+        let event = reader.read_event().ok()?;
+        match event {
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                let name = element.name();
+                let name = name.as_ref();
+                if depth == 0 {
+                    if saw_config || name != "config" {
+                        return None;
+                    }
+                    saw_config = true;
+                } else if depth == 1 && name == "plate" {
+                    if matches!(event, Event::Empty(_)) {
+                        return None; // A direct plate without an ID makes the count ambiguous.
+                    }
+                    in_plate = true;
+                }
+
+                let is_plate_metadata = depth == 2 && in_plate && name == "metadata";
+                let (mut key, mut value) = (None, None);
+                for attribute in element.attributes() {
+                    let attribute = attribute.ok()?;
+                    if attribute.value.contains('<') {
+                        return None;
+                    }
+                    let decoded = attribute.normalized_value(XmlVersion::Implicit1_0).ok()?;
+                    if is_plate_metadata {
+                        match attribute.key.as_ref() {
+                            "key" => key = Some(decoded),
+                            "value" => value = Some(decoded),
+                            _ => {}
+                        }
+                    }
+                }
+                if matches!(key.as_deref(), Some("plater_id" | "plate_id")) {
+                    let id = value?.parse::<i64>().ok().filter(|id| *id > 0)?;
+                    if plate_id.replace(id).is_some() {
+                        return None;
+                    }
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                // quick-xml checks matching end names; the depth check at EOF
+                // also catches files truncated after an otherwise valid plate.
+                if depth == 2 && in_plate {
+                    if !plate_ids.insert(plate_id.take()?) {
+                        return None;
+                    }
+                    in_plate = false;
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            Event::Eof => {
+                return (saw_config && depth == 0 && !plate_ids.is_empty())
+                    .then_some(plate_ids.len() as i64);
+            }
+            Event::DocType(_) => return None,
+            Event::Decl(decl) if position != 0 || decl.version().is_err() => return None,
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return None,
+            _ => {}
+        }
     }
 }
 
@@ -504,6 +636,152 @@ mod tests {
   "layer_height": "0.2",
   "filament_type": ["PLA", "PLA"]
 }"#;
+
+    const EMPTY_SLICE_INFO: &str = r#"<?xml version="1.0"?>
+<config><header><header_item key="X-BBL-Application" value="OrcaSlicer"/></header></config>"#;
+
+    const MODEL_SETTINGS: &str = r#"<?xml version="1.0"?>
+<config>
+ <object><plate><metadata key="plate_id" value="99"/></plate></object>
+ <plate><metadata value="2" key="plater_id"/></plate>
+ <plate><metadata key="plate_id" value="7"></metadata>
+        <metadata key="prediction" value="1234"/>
+        <model_instance><metadata key="plate_id" value="99"/></model_instance></plate>
+</config>"#;
+
+    #[test]
+    fn unsliced_orca_counts_direct_model_settings_plates_without_print_time() {
+        let p = write_3mf(
+            "unsliced-orca.3mf",
+            &[
+                ("Metadata/slice_info.config", EMPTY_SLICE_INFO.as_bytes()),
+                ("Metadata/model_settings.config", MODEL_SETTINGS.as_bytes()),
+            ],
+        );
+        let d = parse(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(d.format, "3mf-orca");
+        assert_eq!(d.plate_count, Some(2));
+        assert_eq!(d.print_time_seconds, None);
+    }
+
+    #[test]
+    fn unsliced_bambu_can_lack_a_slice_info_entry() {
+        let p = write_3mf(
+            "unsliced-bambu.3mf",
+            &[
+                (
+                    "Metadata/project_settings.config",
+                    PROJECT_SETTINGS.as_bytes(),
+                ),
+                ("Metadata/model_settings.config", MODEL_SETTINGS.as_bytes()),
+            ],
+        );
+        let d = parse(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(d.format, "3mf-bambu");
+        assert_eq!(d.plate_count, Some(2));
+    }
+
+    #[test]
+    fn truncated_slice_info_is_not_evidence_of_an_unsliced_project() {
+        let p = write_3mf(
+            "truncated-slice-info.3mf",
+            &[
+                ("Metadata/slice_info.config", b"<config><header/>"),
+                ("Metadata/model_settings.config", MODEL_SETTINGS.as_bytes()),
+            ],
+        );
+        let d = parse(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(d.plate_count, None);
+    }
+
+    #[test]
+    fn slice_info_takes_priority_over_model_settings() {
+        let p = write_3mf(
+            "slice-priority.3mf",
+            &[
+                ("Metadata/slice_info.config", SLICE_INFO.as_bytes()),
+                ("Metadata/model_settings.config", MODEL_SETTINGS.as_bytes()),
+            ],
+        );
+        let d = parse(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(d.plate_count, Some(1));
+        assert_eq!(d.print_time_seconds, Some(3600));
+    }
+
+    #[test]
+    fn generic_3mf_does_not_use_model_settings() {
+        let p = write_3mf(
+            "generic-model-settings.3mf",
+            &[("Metadata/model_settings.config", MODEL_SETTINGS.as_bytes())],
+        );
+        let d = parse(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(d.format, "3mf");
+        assert_eq!(d.plate_count, None);
+    }
+
+    #[test]
+    fn invalid_model_settings_do_not_yield_partial_plate_counts() {
+        let valid = r#"<plate><metadata key="plater_id" value="1"/></plate>"#;
+        let invalid = [
+            format!("<config>{valid}<plate/></config>"),
+            format!(
+                r#"<config>{valid}<plate><metadata key="plate_id" value="01"/></plate></config>"#
+            ),
+            format!(
+                r#"<config>{valid}<plate><metadata key="plate_id" value="0"/></plate></config>"#
+            ),
+            format!(
+                r#"<config>{valid}<plate><metadata key="plate_id" value="-2"/></plate></config>"#
+            ),
+            format!(
+                r#"<config>{valid}<plate><metadata key="plate_id" value="2x"/></plate></config>"#
+            ),
+            format!(
+                r#"<config>{valid}<plate><metadata key="plate_id" value="2" value="3"/></plate></config>"#
+            ),
+            format!(
+                r#"<config>{valid}<plate><metadata key="plate_id" value="2"/><metadata key="plater_id" value="3"/></plate></config>"#
+            ),
+            format!("<config>{valid}"),
+            format!("<config>{valid}</wrong>"),
+            format!("<config>{valid}</config><config/>"),
+            format!("<other>{valid}</other>"),
+            format!("<config><object>{valid}</object></config>"),
+        ];
+        for (i, model_settings) in invalid.iter().enumerate() {
+            let p = write_3mf(
+                &format!("invalid-model-settings-{i}.3mf"),
+                &[
+                    ("Metadata/slice_info.config", EMPTY_SLICE_INFO.as_bytes()),
+                    ("Metadata/model_settings.config", model_settings.as_bytes()),
+                ],
+            );
+            let d = parse(&p).unwrap();
+            std::fs::remove_file(&p).unwrap();
+            assert_eq!(d.plate_count, None, "{model_settings}");
+        }
+    }
+
+    #[test]
+    fn oversized_model_settings_do_not_supply_plate_count() {
+        let mut oversized = MODEL_SETTINGS.as_bytes().to_vec();
+        oversized.resize(MAX_CONFIG_BYTES as usize + 1, b' ');
+        let p = write_3mf(
+            "oversized-model-settings.3mf",
+            &[
+                ("Metadata/slice_info.config", EMPTY_SLICE_INFO.as_bytes()),
+                ("Metadata/model_settings.config", &oversized),
+            ],
+        );
+        let d = parse(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(d.plate_count, None);
+    }
 
     #[test]
     fn parses_full_bambu_3mf() {

@@ -15,7 +15,14 @@ const QUIET_MS = 1200;
 /** A short breather between items so we never monopolize the worker. */
 const YIELD_MS = 60;
 
-export type WarmItem = { id: string; ext: string };
+export type WarmItem = { id: string; ext: string; bytes: number };
+
+// Compressed projects can expand far beyond the disk cache limit. Avoid
+// decoding a large assembly in the background alongside the current preview.
+export function canWarm(item: WarmItem): boolean {
+  const ext = item.ext.toLowerCase();
+  return PREVIEWABLE.has(ext) && (ext !== "3mf" || item.bytes <= 12 * 1024 * 1024);
+}
 
 // The queue is a module-level reference the drain loop reads each iteration, so
 // replacing it (a new scan) is picked up live by an already-running loop.
@@ -56,7 +63,7 @@ async function drain(): Promise<void> {
  * loop if it isn't already running. Safe to call repeatedly.
  */
 export function warmLibrary(models: WarmItem[]): void {
-  queue = models.filter((m) => PREVIEWABLE.has(m.ext.toLowerCase()));
+  queue = models.filter(canWarm);
   if (!running && queue.length > 0) void drain();
 }
 

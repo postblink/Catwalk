@@ -1,0 +1,9 @@
+{
+  "build": { "features": ["mac-app-store"] },
+  "bundle": {
+    "targets": ["app"],
+    "createUpdaterArtifacts": false,
+    "macOS": { "entitlements": "mac/Store.entitlements" }
+  },
+  "plugins": { "updater": null }
+}

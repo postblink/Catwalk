@@ -35,7 +35,9 @@ export function assembleMeshes(meshes: MeshBuffers[]): THREE.Group {
       });
     } else {
       if (m.index) geo.setIndex(new THREE.BufferAttribute(m.index, 1));
-      material = makeMaterial();
+      const surface = makeMaterial();
+      if (m.colors?.length === 3) surface.color.fromArray(m.colors);
+      material = surface;
     }
 
     group.add(new THREE.Mesh(geo, material));

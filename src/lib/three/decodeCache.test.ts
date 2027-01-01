@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { serializeDecode, deserializeDecode } from "./decodeCache";
+import { serializeDecode, deserializeDecode, decodePreview } from "./decodeCache";
 import type { MeshBuffers } from "./parse3mfCore";
 
 function defaultMesh(): MeshBuffers {
@@ -55,9 +55,30 @@ describe("decodeCache serialize/deserialize", () => {
     src.forEach((m, i) => expectMeshEqual(out[i], m));
   });
 
+  it("rejects an oversized cache entry before copying its mesh data", () => {
+    // Model a large assembly without allocating a second geometry buffer in the test.
+    const mesh = defaultMesh();
+    Object.defineProperty(mesh.positions, "byteLength", { value: 96 * 1024 * 1024 });
+    Object.defineProperty(mesh.positions, "buffer", { get() { throw new Error("copied"); } });
+    expect(() => serializeDecode([mesh], null)).toThrow(/cache limit/);
+  });
+
   it("round-trips an empty mesh list", () => {
     const out = deserializeDecode(serializeDecode([]));
     expect(out).toEqual([]);
+  });
+
+  it("preserves sparse plate IDs across restarts and distinguishes old aggregate caches", () => {
+    const meshes = [defaultMesh(), paintedMesh(), defaultMesh()];
+    const plates = [{ plateId: 2, meshIndices: [0, 2] }, { plateId: 9, meshIndices: [1] }];
+    const blob = serializeDecode(meshes, plates);
+    expect(new TextDecoder().decode(blob.slice(0, 4))).toBe("CWD2");
+    expect(decodePreview(blob)).toEqual({ meshes, plateMembership: plates });
+    expect(decodePreview(serializeDecode(meshes)).plateMembership).toBeUndefined();
+    expect(decodePreview(serializeDecode(meshes, null)).plateMembership).toBeNull();
+    expect(() => decodePreview(blob.slice(0, -1))).toThrow(/truncated/);
+    new DataView(blob).setFloat64(8 + 20, NaN, true);
+    expect(() => decodePreview(blob)).toThrow(/plate/);
   });
 
   it("writes the CWD1 magic header", () => {

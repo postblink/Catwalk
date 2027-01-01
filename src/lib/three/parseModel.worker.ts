@@ -65,14 +65,16 @@ function collectTransfers(result: Parse3mfResult): Transferable[] {
     if (m.colors) transfers.push(m.colors.buffer);
     if (m.index) transfers.push(m.index.buffer);
   }
-  return transfers;
+  // Instances can share indices and untransformed positions. postMessage
+  // rejects an entire response if the transfer list contains a duplicate.
+  return [...new Set(transfers)];
 }
 
 self.onmessage = (e: MessageEvent<RequestMsg>) => {
   const { id, ext, buffer } = e.data;
   try {
     let result: Parse3mfResult;
-    if (ext === "3mf") result = parse3mf(buffer);
+    if (ext === "3mf") result = parse3mf(buffer, undefined, { includePlateMembership: true });
     else if (ext === "stl") result = parseStl(buffer);
     else if (ext === "obj") result = parseObj(buffer);
     else throw new Error(`worker: unsupported extension .${ext}`);

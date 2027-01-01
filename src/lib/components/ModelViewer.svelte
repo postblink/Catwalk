@@ -2,15 +2,17 @@
   import { untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { Canvas } from "@threlte/core";
-  import type * as THREE from "three";
-  import { Loader, Box, Grid3x3, AlertTriangle, Maximize2, X } from "lucide-svelte";
+  import { Loader, Box, Grid3x3, AlertTriangle, Maximize2, ChevronDown, X } from "lucide-svelte";
   import ViewerScene from "./ViewerScene.svelte";
-  import { loadPreview } from "$lib/three/previewLoader";
+  import { loadPreview, selectPlate, type Preview } from "$lib/three/previewLoader";
 
   let { modelId, extension }: { modelId: string; extension: string } = $props();
 
-  let object = $state<THREE.Object3D | null>(null);
-  let radius = $state(1);
+  let preview = $state.raw<Preview | null>(null);
+  let plateId = $state(0);
+  const view = $derived(preview && selectPlate(preview, plateId));
+  const object = $derived(view?.object ?? null);
+  const radius = $derived(view?.radius ?? 1);
   let loading = $state(false);
   let error = $state<string | null>(null);
   // The model's thumbnail (embedded PNG for 3MF, generated for STL/OBJ). Shown
@@ -43,7 +45,8 @@
     const token = ++loadToken;
     loading = true;
     error = null;
-    object = null;
+    preview = null;
+    plateId = 0;
     revokeThumb();
 
     // Race the thumbnail in alongside the parse so the user sees something the
@@ -64,8 +67,7 @@
       // instantly. The returned object is owned by the cache — never dispose it.
       const result = await loadPreview(id, ext);
       if (token !== loadToken) return; // superseded by a newer load
-      radius = result.radius;
-      object = result.object;
+      preview = result;
       revokeThumb(); // interactive view is ready — drop the placeholder
     } catch (e) {
       if (token !== loadToken) return;
@@ -108,6 +110,25 @@
 
 <svelte:window onkeydown={onKeydown} />
 
+{#snippet platePicker()}
+  {#if preview?.plates}
+    <label class="app-chrome absolute left-3 top-3 max-w-[55%]">
+      <select
+        class="max-w-full appearance-none rounded-md border border-border bg-surface-raised py-1.5 pl-2.5 pr-7 text-xs text-fg scheme-dark focus-visible:outline-2 focus-visible:outline-primary"
+        aria-label="Build plate"
+        title="Preview one plate. File details and slicer actions still use the entire project."
+        bind:value={plateId}
+      >
+        <option value={0}>All plates</option>
+        {#each preview.plates as plate (plate.plateId)}
+          <option value={plate.plateId}>Plate {plate.plateId}</option>
+        {/each}
+      </select>
+      <ChevronDown size={14} class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted" />
+    </label>
+  {/if}
+{/snippet}
+
 <div class="relative h-full w-full bg-surface">
   {#if error && thumbUrl}
     <div class="flex h-full flex-col items-center justify-center gap-2 bg-surface">
@@ -128,6 +149,7 @@
       <Canvas>
         <ViewerScene {object} {radius} {wireframe} />
       </Canvas>
+      {@render platePicker()}
     {/if}
 
     {#if loading}
@@ -185,6 +207,8 @@
       <Canvas>
         <ViewerScene {object} {radius} {wireframe} />
       </Canvas>
+
+      {@render platePicker()}
 
       <!-- Modal toolbar -->
       <div class="app-chrome absolute bottom-4 left-1/2 flex -translate-x-1/2 gap-1 rounded-lg border border-border bg-surface-raised/90 p-1 backdrop-blur">

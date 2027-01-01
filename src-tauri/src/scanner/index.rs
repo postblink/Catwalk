@@ -38,7 +38,7 @@ pub struct ScanResult {
 
 /// Raise this when the 3MF reader starts reporting something it got wrong or
 /// left out before. The next scan then re-reads files it would otherwise skip.
-const DETAILS_VERSION: i64 = 1;
+const DETAILS_VERSION: i64 = 2;
 
 /// Existing row state we need to decide whether a file changed.
 #[derive(sqlx::FromRow)]
@@ -69,8 +69,9 @@ where
         .ok_or(AppError::NotFound)?;
 
     let root_path = Path::new(&root);
-    match disk::check(root_path).await {
+    match disk::check_library(library_id.to_owned(), root_path).await {
         Folder::Ready => {}
+        Folder::Denied => return Err(disk::denied(root_path)),
         Folder::Silent => return Err(disk::silent(root_path)),
         Folder::Gone => {
             return Err(AppError::InvalidInput(format!(
@@ -825,8 +826,9 @@ pub async fn remove_missing(pool: &SqlitePool, library_id: &str) -> AppResult<us
         .await?
         .ok_or(AppError::NotFound)?;
     let root = Path::new(&root);
-    match disk::check(root).await {
+    match disk::check_library(library_id.to_owned(), root).await {
         Folder::Ready => {}
+        Folder::Denied => return Err(disk::denied(root)),
         Folder::Silent => return Err(disk::silent(root)),
         Folder::Gone => return Err(AppError::InvalidInput(
             "The library folder isn't available, so Catwalk can't tell which files are really gone"
@@ -1268,7 +1270,7 @@ mod tests {
         // As an older version left it: no size, and a suggestion turned down.
         for sql in [
             "UPDATE model_metadata SET bbox_max_x = NULL",
-            "UPDATE models SET details_version = 0",
+            "UPDATE models SET details_version = 1",
             "DELETE FROM model_tags",
         ] {
             sqlx::query(sql).execute(&pool).await.unwrap();
